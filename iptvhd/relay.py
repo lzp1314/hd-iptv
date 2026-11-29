@@ -2486,24 +2486,35 @@ class Relay:
         url, ua = self.upstream(slug, fresh=fresh, rotate=rotate, soft=soft)
         status, _, body, final = self._fetch(url, ua)
         ysp_url = _is_ysp_url(url)
+
+        def _lost(s: int, b: bytes) -> bool:
+            """这一枪是不是白打了：被拒、连不上，或者 200 但正文是空的。
+
+            第三种（200 空正文）以前既不算成功也不重试，直接记一次失败就返回。
+            实测央视频的 CDN 在切节点 / 回源没拿到内容时会回一个 200 空包，
+            再要一次往往就有——不重试等于白等一整轮刷新。
+            """
+            return s in _GONE or s == 0 or (s == 200 and not b)
+
         # 状态码 0 是**连接层**失败：``_fetch`` 里 IPv4 / IPv6 两族都已经试过、
         # 都没建起来（DNS 超时、TLS 被掐、边缘节点正在切），跟 403 那种「上游
         # 明确拒了你」不是一回事。这种多数是一过性抖动，原址立刻再试一次的代价
         # 很小；不试的代价是播放器这一轮只能拿旧清单、再等两秒自己来问——用户
         # 看到的就是「断一下又好了」。重试用短超时，别让它陪着等满 8 秒。
+        # 空正文同理：它是「这一枪空手而归」，不是「上游拒绝」。
         # 预热（soft）不重试：它本来就只是提前试试，失败就失败。
-        if status == 0 and not soft:
+        if (status == 0 or (status == 200 and not body)) and not soft:
             status, _, body, final = self._fetch(url, ua, timeout=min(self._timeout, 3.0))
-        if (status in _GONE or status == 0) and not soft:
+        if _lost(status, body) and not soft:
             # 同一个清单地址连取几次就会被 CDN 拒。**先换入口，不要急着重新取票**：
             # 央视频的主入口到期时备份入口还是 200（实测），换过去是同一个 token、
             # 不消耗取票预算、也不重新抽节点，一次就能接上。两个入口都被拒才往下走。
             if ysp_url:
-                # 「连不上」走同一条链，但意义完全不同：票是好的，是这个节点对本机
-                # 是死的。以前 0 只原地重试一次就报错，票还留在缓存里 110 秒，于是
-                # 每一轮刷新都撞同一个死节点——用户看到的就是「一直取清单失败、
-                # 始终播不出来」，而备用入口可能是通的，压根没被试过。
-                cold = status == 0
+                # 「连不上 / 空正文」走同一条链，但意义完全不同：票是好的，是这个
+                # 节点对本机是死的。以前 0 只原地重试一次就报错，票还留在缓存里
+                # 110 秒，于是每一轮刷新都撞同一个死节点——用户看到的就是「一直取
+                # 清单失败、始终播不出来」，而备用入口可能是通的，压根没被试过。
+                cold = status == 0 or (status == 200 and not body)
                 if self._rotate_entry(
                     slug,
                     hold=_ENTRY_BLIP if cold else _ENTRY_COOLDOWN,
@@ -2517,12 +2528,12 @@ class Relay:
                 # 本机被限流。以前这里直接 30 秒静默，正好把窗口里那 9 秒耗干，
                 # 用户看到的就是断流 + 限流横幅反复出现。连续两次被拒（streak≥1）
                 # 才认为真是出口级限流，交给下面 _cool_all_forbidden。
-                if status in _GONE or status == 0:
+                if _lost(status, body):
                     with self._lock:
                         streak = self._retry_hits.get(slug, 0)
                     reload = streak < 1
-                    if status == 0:
-                        # 连不上时换票要节流：重取一张票意味着重新抽节点，
+                    if status == 0 or (status == 200 and not body):
+                        # 连不上 / 空正文时换票要节流：重取一张票意味着重新抽节点，
                         # 抽到同一个坏节点很常见，不限制就变成「每 12 秒换一张」。
                         reload = reload and self._may_reload_ticket(slug)
                     if reload:
@@ -2550,7 +2561,15 @@ class Relay:
             note = ""
             if status == 0:
                 note = self._take_fetch_error(url) or self._take_fetch_error(final)
-            message = f"上游返回 {status}" + (f"（{note}）" if note else "")
+            if status == 0:
+                # 括号里没有原因时也要说人话：光一个「0」看起来像程序 bug。
+                message = f"上游返回 0（{note}）" if note else "上游返回 0（连不上）"
+            elif not body:
+                # 200 但正文是空的：CDN 刚切节点、回源没拿到时会这样。它不是
+                # 「上游拒绝」，写成「上游返回 200」又像成功——两种都误导人。
+                message = f"上游返回空内容（{status}）"
+            else:
+                message = f"上游返回 {status}"
             if not soft:
                 dns = bool(note) and _is_local_dns(note)
                 self._mark_failed(slug, message, dns=dns)
