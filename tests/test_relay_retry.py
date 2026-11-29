@@ -1,11 +1,13 @@
-"""连接层失败（状态码 0）的即时重试。
+"""连接层失败（状态码 0）的三层救法。
 
-``status 0`` 不是「上游拒绝」，是根本没连上（DNS / TLS / 建连失败）。这种失败
-以前只记一笔就交给播放器等下一轮，一轮就是两秒的画面断粮。这里锁住三条边界：
+``status 0`` 不是「上游拒绝」，是根本没连上（DNS / TLS / 建连超时）。它对用户
+的表现最狠：要么断一下又好了，要么——如果那张票抽到的节点对本机是死的——
+**一直取不到清单、始终播不出来**。这里锁住四件事：
 
-* 只重试一次——两次都 0 就是路真的不通，再试只是白烧请求；
-* 清单重试用短超时，别让播放器陪着等满 8 秒；
-* 预热（soft）不重试，它本来只是提前试试。
+* 原址立刻重试一次（短超时），吃掉一秒级抖动；
+* 还是不行就换同一张票的**备用入口**（连不上不等于被拒，备用入口可能是通的）；
+* 备用入口也不行才换新票，而且换票要节流；
+* 失败时把**真实原因**（DNS / 超时 / TLS）写进日志，别只剩一句「上游返回 0」。
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ import unittest
 from iptvhd.relay import Relay, RelayError, encode
 
 BASE = "https://hlsliveali-cdn.ysp.cctv.cn/TOKEN/1.m3u8"
+MIRROR_HOST = "bkhlsliveali-cdn.ysp.cctv.cn"
 
 MASTER = """#EXTM3U
 #EXT-X-VERSION:3
@@ -27,20 +30,26 @@ seg-2.ts
 
 
 class Scripted(Relay):
-    """按脚本返回响应的 Relay：每个地址配一串 ``(状态码, 正文)``，用完停在最后一项。"""
+    """按脚本返回响应的 Relay：每个地址配一串 ``(状态码, 正文)``，用完停在最后一项。
 
-    def __init__(self, script: dict[str, list[tuple[int, str]]], **options) -> None:
+    ``note`` 模拟 ``_fetch`` 里记下的真实原因（0 的时候才有）。
+    """
+
+    def __init__(self, script: dict[str, list[tuple[int, str]]], note: str = "", **options) -> None:
         super().__init__(lambda slug: (BASE, "qqlive"), **options)
         self.script = {k: list(v) for k, v in script.items()}
+        self.note = note
         self.calls: list[tuple[str, float | None]] = []
 
     def _fetch(self, url, ua, *, timeout=None):  # noqa: ANN001 - 测试替身
         name = url.rsplit("/", 1)[-1]
-        self.calls.append((name, timeout))
+        self.calls.append((url, timeout))
         seq = self.script.get(name)
         if not seq:
             return 404, {}, b"", url
         status, body = seq.pop(0) if len(seq) > 1 else seq[0]
+        if status == 0 and self.note:
+            self._note_fetch_error(url, self.note)
         ctype = "video/mp2t" if name.endswith(".ts") else "application/vnd.apple.mpegurl"
         return status, {"Content-Type": ctype}, body.encode(), url
 
@@ -66,12 +75,30 @@ class ManifestRetryTest(unittest.TestCase):
         self.assertIsNotNone(second[1], "重试必须带短超时")
         self.assertLessEqual(second[1], 3.0, "重试不该陪着等满 8 秒")
 
-    def test_two_blips_fail_without_a_third_try(self) -> None:
+    def test_dead_entry_falls_back_to_backup_entry(self) -> None:
+        """原址两次都连不上 → 换备用入口。这是「票抽到死节点」的唯一出口。"""
         r = _relay({"1.m3u8": [(0, ""), (0, ""), (200, MASTER)]})
+        text = r.playlist("cctv6")
+        self.assertEqual(text.count("#EXTINF"), 2)
+        hosts = [c[0].split("/")[2] for c in r.calls]
+        self.assertEqual(hosts[2], MIRROR_HOST, "第三次必须是备用入口，不是原址")
+        self.assertEqual(r.entry_switches, 1)
+        self.assertEqual(r.failures, 0, "救回来了就不算失败")
+
+    def test_blips_escalate_entry_then_ticket_then_give_up(self) -> None:
+        r = _relay({"1.m3u8": [(0, "")]})
         with self.assertRaises(RelayError):
             r.playlist("cctv6")
-        self.assertEqual(len(r.calls), 2, "只允许重试一次")
-        self.assertEqual(r.failures, 1)
+        self.assertEqual(len(r.calls), 4, "原址重试 → 备用入口 → 换票，各一次")
+        self.assertEqual(r.entry_switches, 1)
+        self.assertEqual(r.failures, 1, "一轮下来只记一次失败")
+
+    def test_cold_failure_sets_a_short_backoff(self) -> None:
+        """连不上不能按 1 秒的节拍反复撞同一个死节点。"""
+        r = _relay({"1.m3u8": [(0, "")]})
+        with self.assertRaises(RelayError):
+            r.playlist("cctv6")
+        self.assertGreater(r._next_try.get("cctv6", 0.0), 0.0, "必须留下一段退避")
 
     def test_warm_up_does_not_retry(self) -> None:
         r = _relay({"1.m3u8": [(0, ""), (200, MASTER)]})
@@ -88,6 +115,36 @@ class ManifestRetryTest(unittest.TestCase):
         self.assertTrue(all(t is None for t in timeouts), "403 的重试不该带短超时")
 
 
+class FailureReasonTest(unittest.TestCase):
+    """状态码 0 必须带上「为什么」，并且分类记到不同的计数器上。"""
+
+    def test_dns_failure_is_recorded_separately(self) -> None:
+        r = _relay({"1.m3u8": [(0, "")]}, note="域名解析失败")
+        with self.assertRaises(RelayError) as ctx:
+            r.playlist("cctv6")
+        self.assertIn("域名解析失败", str(ctx.exception), "错误文案里要有真实原因")
+        self.assertEqual(r.dns_failures, 1, "DNS 失败单独记")
+        self.assertEqual(r.failures, 0, "不能混进「上游拒绝」")
+
+    def test_dns_failure_backs_off_longer(self) -> None:
+        r = _relay({"1.m3u8": [(0, "")]}, note="DNS 解析超时")
+        with self.assertRaises(RelayError):
+            r.playlist("cctv6")
+        dns_gap = r._next_try["cctv6"]
+        r2 = _relay({"1.m3u8": [(0, "")]}, note="TimeoutError: timed out")
+        with self.assertRaises(RelayError):
+            r2.playlist("cctv6")
+        self.assertGreater(dns_gap, r2._next_try["cctv6"], "DNS 的负缓存是 15 秒，退避要更长")
+
+    def test_timeout_message_keeps_plain_failure_counter(self) -> None:
+        r = _relay({"1.m3u8": [(0, "")]}, note="TimeoutError: timed out")
+        with self.assertRaises(RelayError) as ctx:
+            r.playlist("cctv6")
+        self.assertIn("TimeoutError", str(ctx.exception))
+        self.assertEqual(r.failures, 1)
+        self.assertEqual(r.dns_failures, 0)
+
+
 class SegmentRetryTest(unittest.TestCase):
     SEG = "https://hlsliveali-cdn.ysp.cctv.cn/TOKEN/seg-1.ts"
 
@@ -99,11 +156,21 @@ class SegmentRetryTest(unittest.TestCase):
         self.assertEqual(len(r.calls), 2)
         self.assertEqual(r.failures, 0, "救回来的分片不该记成失败")
 
-    def test_segment_two_blips_raise_without_a_third_try(self) -> None:
+    def test_segment_dead_entry_uses_mirror(self) -> None:
+        """分片连不上也换镜像入口：节点死掉时，另一个入口常常是通的。"""
         r = _relay({"seg-1.ts": [(0, ""), (0, ""), (200, "TS")]})
+        status, _ctype, body, _extra = r.resource("cctv6", encode(self.SEG))
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"TS")
+        hosts = [c[0].split("/")[2] for c in r.calls]
+        self.assertEqual(hosts[2], MIRROR_HOST)
+        self.assertEqual(r.segment_entry_switches, 1)
+
+    def test_segment_gives_up_after_mirror(self) -> None:
+        r = _relay({"seg-1.ts": [(0, "")]})
         with self.assertRaises(RelayError):
             r.resource("cctv6", encode(self.SEG))
-        self.assertEqual(len(r.calls), 2, "只允许重试一次")
+        self.assertEqual(len(r.calls), 4, "原址 → 原址 → 镜像 → 原址，然后放弃")
 
 
 if __name__ == "__main__":

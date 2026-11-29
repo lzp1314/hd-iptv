@@ -256,12 +256,18 @@ async function loadStatus() {
       } else if (relay.failures > 0) {
         const detail = (relay.errors && relay.errors[0]) ? `（${relay.errors[0]}）` : "";
         const proxy = relay.mode === "proxy";
+        // 解析失败不占 failures（那是本机的事），但两类同时出现时也不能被
+        // 「上游拒绝」这一句盖住——三种原因要修的地方完全不同。
+        const dnsHint = relay.dns_failures > 0
+          ? ` 另有 ${relay.dns_failures} 次本机域名解析失败（请求没发出去），先把容器的 DNS 换成 223.5.5.5。`
+          : "";
         banner.hidden = false;
         banner.textContent =
           `取清单时上游拒绝过 ${relay.failures} 次${detail}，其中 ${relay.stale_served || 0} 次用上一份清单顶住了。` +
           (proxy
             ? "当前是「经本机转发」模式。被拒基本是出口速率超了——把「清单刷新」调到 10~12 秒、别连着切台，比改播放方式有用。"
-            : "分片由播放器直连 CDN；央视频、咪咕仍按模块设置走本机转发，不受这里影响。");
+            : "分片由播放器直连 CDN；央视频、咪咕仍按模块设置走本机转发，不受这里影响。") +
+          dnsHint;
       } else if (relay.dns_failures > 0) {
         // 本机解析失败和上游拒绝是两件事：请求一个字节都没发出去，
         // 等解封、换 IP 都没有用，该查的是 NAS 自己的 DNS。
