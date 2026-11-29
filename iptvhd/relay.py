@@ -118,6 +118,13 @@ _PLAIN_SUFFIX = (".ysp.cctv.cn",)
 _TICKET_TTL = 110.0
 # 某个入口刚被 403：这么久之内不再选它。
 _ENTRY_COOLDOWN = 60.0
+# 某个入口**连不上**（状态码 0，不是被拒）：只歇这么久。
+#
+# 两者的性质不一样。「403」是上游对这张票/这个出口的判断，熄一分钟是给它时间
+# 过去；「连不上」更可能是边缘节点对本机是死的，也可能只是十几秒的网络抖动。
+# 拿 60 秒去惩罚一次抖动，代价是把好好的备用入口也一起关掉（2026-11-27 那次
+# 换票风暴就是这么起来的）。15 秒够跨过一次抖动，又不会把死节点留在轮转里。
+_ENTRY_BLIP = 15.0
 # 主、备入口**都**回 403 = 本机出口正在被官方限流。此后这么久一枪不打上游。
 #
 # 为什么是 30 秒而不是「退避 1 秒再试」：播放器失败后的重试是毫秒级的，我们
@@ -1132,6 +1139,13 @@ class Relay:
         # 「失败过」不代表「现在不能试」，这行区别是这一版的核心。
         self._failed: dict[str, float] = {}
         self._errors: dict[str, str] = {}                     # slug -> 最近一次错误
+        # 连接层失败的**真实原因**（url -> ``resp.error``）：状态码 0 只是
+        # 「没连上」这一个结论，底下可能是 DNS 解析失败、TLS 被掐、还是连超时。
+        # 以前 ``_fetch`` 拿到 0 就把原因丢了，面板和日志只剩一句「上游返回 0」，
+        # 分不清是 NAS 自己的 DNS 抽风还是那个节点不通——等于盲修。
+        self._fetch_notes: dict[str, str] = {}
+        # slug -> 上次为「连不上」换新票的时刻。换票是最贵的一步，必须节流。
+        self._cold_reticket: dict[str, float] = {}
         self._playlists: dict[str, tuple[float, str, int]] = {}  # 旧版缓存，保留给 stats 兼容
         self._flights: dict[str, threading.Lock] = {}         # slug -> 拉清单的去重锁
         # 分片窗口（按频道，不按对外地址）：同一个台无论是内网还是反代访问，
@@ -1413,12 +1427,18 @@ class Relay:
             return current, ""
         return "", ""
 
-    def _rotate_entry(self, slug: str) -> bool:
+    def _rotate_entry(
+        self, slug: str, hold: float = _ENTRY_COOLDOWN, reason: str = "被拒"
+    ) -> bool:
         """当前入口刚被上游拒：标坏它并立刻切到下一个，返回是否切成功。
 
         这是现在唯一的换入口触发点——不再按固定时间切。播放器正等着这一份
         清单/分片，换到备份入口往往是立刻恢复（实测主入口 403 时备份入口
         还是 200）。没有下一个可用入口就返回 False，由上层进入退避。
+
+        ``reason`` / ``hold`` 给「连不上」那条路用：那种失败不是上游的判断，
+        熄火时间要短得多（见 ``_ENTRY_BLIP``），日志也不该说「被拒」——那会
+        把一次网络抖动误导成限流。
         """
         now = time.time()
         note = ""
@@ -1430,7 +1450,7 @@ class Relay:
             urls = ent["urls"]
             idx = ent["idx"]
             if 0 <= idx < len(urls):
-                self._entry_bad[urls[idx]] = now + _ENTRY_COOLDOWN
+                self._entry_bad[urls[idx]] = now + hold
             for nxt in range(idx + 1, len(urls)):
                 if self._entry_bad.get(urls[nxt], 0.0) > now:
                     continue
@@ -1438,7 +1458,7 @@ class Relay:
                 ent["at"] = now
                 self._cache[slug] = (ent["born"], urls[nxt], hit[2])
                 self.entry_switches += 1
-                note = f"入口被拒，换到备用入口（第 {nxt + 1}/{len(urls)} 个）"
+                note = f"入口{reason}，换到备用入口（第 {nxt + 1}/{len(urls)} 个）"
                 break
             else:
                 return False
@@ -1693,7 +1713,7 @@ class Relay:
                 self._windows.clear()
                 self._raw.clear()
 
-    def _mark_failed(self, slug: str, message: str) -> None:
+    def _mark_failed(self, slug: str, message: str, *, dns: bool = False) -> None:
         """记一次失败并进入冷却。
 
         冷却不只是防接口被敲爆：一个频道的分片请求是并发来的，失败时若不加
@@ -1711,7 +1731,11 @@ class Relay:
         with self._lock:
             self._failed[slug] = now
             self._errors[slug] = message
-            self.failures += 1
+            # 本机解析失败和「上游拒绝」分开记：面板要说的是人能动手的那件事。
+            if dns:
+                self.dns_failures += 1
+            else:
+                self.failures += 1
             if "403" in message:
                 hits = self._retry_hits.get(slug, 0)
                 self._retry_hits[slug] = hits + 1
@@ -1737,6 +1761,14 @@ class Relay:
                 self._forbidden_until = max(self._forbidden_until, now + delay)
             else:
                 self._retry_hits.pop(slug, None)
+                if "上游返回 0" in message:
+                    # 连不上（不是被拒）：给它一个间歇，别一秒一次去撞同一个死节点。
+                    # 以前 0 完全不设退避，后台刷新按 1 秒的节拍反复打，DNS 负缓存
+                    # 又让它「瞬时失败」，于是变成每秒两枪的空转。DNS 那种更久一点：
+                    # 解析层自己记着 15 秒的失败，早于它重试只会立刻拿到同一个结果。
+                    self._next_try[slug] = max(
+                        self._next_try.get(slug, 0.0), now + (12.0 if dns else 5.0)
+                    )
 
     def _cool_all_forbidden(self, slug: str) -> None:
         """主备入口同时 403：本机出口被限流，这个台 30 秒内一枪不打。
@@ -1869,6 +1901,10 @@ class Relay:
                 headers=headers,
                 deadline=time.monotonic() + (timeout or self._timeout),
             )
+            if resp.status == 0:
+                # 把原因留给上层拼进日志。键是这次真正去取的地址，取清单那条
+                # 链换过入口后地址会变，所以按地址存而不是按频道存。
+                self._note_fetch_error(url, resp.error)
             return resp.status, dict(resp.headers or {}), resp.body, resp.url or url
         request = urllib.request.Request(url, headers=headers)
         try:
@@ -1882,10 +1918,38 @@ class Relay:
             # _prefetch 的 except RelayError，整条后台刷新线程当场死掉。
             raise RelayError(f"上游不可达：{exc}") from exc
 
+    def _note_fetch_error(self, url: str, note: str) -> None:
+        """记下「连不上」的具体原因。表满了直接清空——它只服务于最近一次诊断。"""
+        if not note:
+            return
+        with self._lock:
+            if len(self._fetch_notes) > 64:
+                self._fetch_notes.clear()
+            self._fetch_notes[url] = note
+
+    def _take_fetch_error(self, url: str) -> str:
+        """取走并清掉某个地址的失败原因（一次性）。"""
+        with self._lock:
+            return self._fetch_notes.pop(url, "") if url else ""
+
+    def _may_reload_ticket(self, slug: str, gap: float = 25.0) -> bool:
+        """连不上之后要不要换一张新票：同一个台 ``gap`` 秒内只换一次。
+
+        换票是这条链上最贵的一步——要调取票接口，还要一直试到一张真能取到
+        清单的地址。而「连不上」很可能是整条出口在抽风，不限速就会变成每
+        十几秒换一张票，把取票接口先敲出风控（那是我们自己造的故障）。
+        """
+        now = time.time()
+        with self._lock:
+            if now - self._cold_reticket.get(slug, 0.0) < gap:
+                return False
+            self._cold_reticket[slug] = now
+        return True
+
     def _fetch_with_entry_failover(
         self, slug: str, url: str, ua: str
     ) -> tuple[int, dict, bytes, str]:
-        """取一片；央视频被拒时换同一张票的镜像入口重取一次。
+        """取一片；央视频被拒 / 连不上时换同一张票的镜像入口重取一次。
 
         清单路径 403 有 ``_rotate_entry`` 换备用入口（同一 token、实测立刻
         200），但分片以前只原址等 0.25 秒重试——入口到期后原址还是 403，
@@ -1906,16 +1970,20 @@ class Relay:
             # 那边的解码错误 / 重缓冲，代价比多打一个请求大得多。只重试一次，
             # 两次都 0 说明这条路真的不通，交给上层报错。
             status, headers, body, final = self._fetch(url, ua, timeout=self._seg_timeout)
-        if status not in _GONE or not _is_ysp_url(url):
+        if not _is_ysp_url(url) or (status not in _GONE and status != 0):
             return status, headers, body, final
+        # 走到这里：要么被拒（401/403/404/410/417），要么根本连不上（0）。
+        # 「连不上」也换镜像入口试一次——节点对本机是死的时候，另一个入口
+        # 常常是通的，而分片失败在播放器那边就是直接重缓冲。只救这一片。
 
         alt = next((m for m in _mirror_entries(url) if m != url), "")
         if alt:
+            was_cold = status == 0
             status, headers, body, final = self._fetch(alt, ua, timeout=self._seg_timeout)
             if status == 200 and body:
                 with self._lock:
                     self.segment_entry_switches += 1
-                self._event(slug, "分片被拒，换备用入口取回")
+                self._event(slug, "分片连不上，换备用入口取回" if was_cold else "分片被拒，换备用入口取回")
                 return status, headers, body, final
         # 备用也救不回：保留原来的偶发重试（入口刚刷新时会撞一次）
         time.sleep(_RETRY_PAUSE)
@@ -2417,6 +2485,7 @@ class Relay:
 
         url, ua = self.upstream(slug, fresh=fresh, rotate=rotate, soft=soft)
         status, _, body, final = self._fetch(url, ua)
+        ysp_url = _is_ysp_url(url)
         # 状态码 0 是**连接层**失败：``_fetch`` 里 IPv4 / IPv6 两族都已经试过、
         # 都没建起来（DNS 超时、TLS 被掐、边缘节点正在切），跟 403 那种「上游
         # 明确拒了你」不是一回事。这种多数是一过性抖动，原址立刻再试一次的代价
@@ -2425,13 +2494,21 @@ class Relay:
         # 预热（soft）不重试：它本来就只是提前试试，失败就失败。
         if status == 0 and not soft:
             status, _, body, final = self._fetch(url, ua, timeout=min(self._timeout, 3.0))
-        ysp_url = _is_ysp_url(url)
-        if status in _GONE and not soft:
+        if (status in _GONE or status == 0) and not soft:
             # 同一个清单地址连取几次就会被 CDN 拒。**先换入口，不要急着重新取票**：
             # 央视频的主入口到期时备份入口还是 200（实测），换过去是同一个 token、
             # 不消耗取票预算、也不重新抽节点，一次就能接上。两个入口都被拒才往下走。
             if ysp_url:
-                if self._rotate_entry(slug):
+                # 「连不上」走同一条链，但意义完全不同：票是好的，是这个节点对本机
+                # 是死的。以前 0 只原地重试一次就报错，票还留在缓存里 110 秒，于是
+                # 每一轮刷新都撞同一个死节点——用户看到的就是「一直取清单失败、
+                # 始终播不出来」，而备用入口可能是通的，压根没被试过。
+                cold = status == 0
+                if self._rotate_entry(
+                    slug,
+                    hold=_ENTRY_BLIP if cold else _ENTRY_COOLDOWN,
+                    reason="连不上" if cold else "被拒",
+                ):
                     url, ua = self.upstream(slug)
                     status, _, body, final = self._fetch(url, ua)
                 # 主备都拒：**先换一张新票重试一次**，别急着认定出口被封。
@@ -2440,10 +2517,15 @@ class Relay:
                 # 本机被限流。以前这里直接 30 秒静默，正好把窗口里那 9 秒耗干，
                 # 用户看到的就是断流 + 限流横幅反复出现。连续两次被拒（streak≥1）
                 # 才认为真是出口级限流，交给下面 _cool_all_forbidden。
-                if status in _GONE:
+                if status in _GONE or status == 0:
                     with self._lock:
                         streak = self._retry_hits.get(slug, 0)
-                    if streak < 1:
+                    reload = streak < 1
+                    if status == 0:
+                        # 连不上时换票要节流：重取一张票意味着重新抽节点，
+                        # 抽到同一个坏节点很常见，不限制就变成「每 12 秒换一张」。
+                        reload = reload and self._may_reload_ticket(slug)
+                    if reload:
                         url, ua = self.upstream(slug, fresh=True)
                         status, _, body, final = self._fetch(url, ua)
             else:
@@ -2463,8 +2545,15 @@ class Relay:
                     url, ua = self.upstream(slug, fresh=True, rotate=True)
                     status, _, body, final = self._fetch(url, ua)
         if status != 200 or not body:
+            # 0 的时候把真实原因捞出来：DNS 解析失败 / 建连超时 / TLS 被掐，
+            # 三者要动手的地方完全不同，日志里必须写清楚。
+            note = ""
+            if status == 0:
+                note = self._take_fetch_error(url) or self._take_fetch_error(final)
+            message = f"上游返回 {status}" + (f"（{note}）" if note else "")
             if not soft:
-                self._mark_failed(slug, f"上游返回 {status}")
+                dns = bool(note) and _is_local_dns(note)
+                self._mark_failed(slug, message, dns=dns)
                 if ysp_url and status in _FORBIDDEN:
                     # 主备入口都回 403：不是这张票的问题，是本机出口正被限流。
                     # 覆盖掉 _mark_failed 给的几秒退避，改成 30 秒一枪不打。
@@ -2472,8 +2561,8 @@ class Relay:
                     self._cool_all_forbidden(slug)
                 # 这一条是「播不出来」的直接证据：面板上看到它密集出现，就是出口
                 # 真的在被拒；只有零星几条则属于正常换票开销。
-                self._event(slug, f"取清单失败：上游返回 {status}")
-            raise RelayError(f"上游返回 {status}，取不到播放清单")
+                self._event(slug, f"取清单失败：{message}")
+            raise RelayError(f"{message}，取不到播放清单")
 
         text = body.decode("utf-8", "replace")
         if "#EXTM3U" not in text:
