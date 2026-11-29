@@ -1901,6 +1901,11 @@ class Relay:
         清单侧自己的 403 轮换照常走，和分片互不干扰。非央视频保持原行为。
         """
         status, headers, body, final = self._fetch(url, ua, timeout=self._seg_timeout)
+        if status == 0:
+            # 分片也一样：连接层失败立刻原址再试一次。分片失败会直接变成播放器
+            # 那边的解码错误 / 重缓冲，代价比多打一个请求大得多。只重试一次，
+            # 两次都 0 说明这条路真的不通，交给上层报错。
+            status, headers, body, final = self._fetch(url, ua, timeout=self._seg_timeout)
         if status not in _GONE or not _is_ysp_url(url):
             return status, headers, body, final
 
@@ -2412,6 +2417,14 @@ class Relay:
 
         url, ua = self.upstream(slug, fresh=fresh, rotate=rotate, soft=soft)
         status, _, body, final = self._fetch(url, ua)
+        # 状态码 0 是**连接层**失败：``_fetch`` 里 IPv4 / IPv6 两族都已经试过、
+        # 都没建起来（DNS 超时、TLS 被掐、边缘节点正在切），跟 403 那种「上游
+        # 明确拒了你」不是一回事。这种多数是一过性抖动，原址立刻再试一次的代价
+        # 很小；不试的代价是播放器这一轮只能拿旧清单、再等两秒自己来问——用户
+        # 看到的就是「断一下又好了」。重试用短超时，别让它陪着等满 8 秒。
+        # 预热（soft）不重试：它本来就只是提前试试，失败就失败。
+        if status == 0 and not soft:
+            status, _, body, final = self._fetch(url, ua, timeout=min(self._timeout, 3.0))
         ysp_url = _is_ysp_url(url)
         if status in _GONE and not soft:
             # 同一个清单地址连取几次就会被 CDN 拒。**先换入口，不要急着重新取票**：
