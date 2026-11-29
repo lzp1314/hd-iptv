@@ -114,6 +114,23 @@ class ManifestRetryTest(unittest.TestCase):
         timeouts = [c[1] for c in r.calls]
         self.assertTrue(all(t is None for t in timeouts), "403 的重试不该带短超时")
 
+    def test_empty_200_is_retried_and_recovers(self) -> None:
+        """200 空正文是「这一枪空手而归」，原址再要一次往往就有。"""
+        r = _relay({"1.m3u8": [(200, ""), (200, MASTER)]})
+        text = r.playlist("cctv6")
+        self.assertEqual(text.count("#EXTINF"), 2)
+        self.assertEqual(len(r.calls), 2)
+        self.assertEqual(r.failures, 0, "救回来了不该记失败")
+
+    def test_empty_200_falls_back_to_backup_entry(self) -> None:
+        """两次空正文 → 换备用入口，和「连不上」走同一条链。"""
+        r = _relay({"1.m3u8": [(200, ""), (200, ""), (200, MASTER)]})
+        text = r.playlist("cctv6")
+        self.assertEqual(text.count("#EXTINF"), 2)
+        hosts = [c[0].split("/")[2] for c in r.calls]
+        self.assertEqual(hosts[2], MIRROR_HOST)
+        self.assertEqual(r.entry_switches, 1)
+
 
 class FailureReasonTest(unittest.TestCase):
     """状态码 0 必须带上「为什么」，并且分类记到不同的计数器上。"""
@@ -143,6 +160,26 @@ class FailureReasonTest(unittest.TestCase):
         self.assertIn("TimeoutError", str(ctx.exception))
         self.assertEqual(r.failures, 1)
         self.assertEqual(r.dns_failures, 0)
+
+    def test_empty_200_is_not_reported_as_200(self) -> None:
+        """200 但正文是空的：既不是成功也不是「拒绝」，文案必须说清楚。
+
+        以前这里写「上游返回 200」，面板就变成「拒绝过 17 次（上游返回 200）」
+        ——自相矛盾，看的人只会以为程序坏了。
+        """
+        r = _relay({"1.m3u8": [(200, "")]})
+        with self.assertRaises(RelayError) as ctx:
+            r.playlist("cctv6")
+        self.assertIn("空内容", str(ctx.exception))
+        self.assertNotIn("返回 200", str(ctx.exception))
+        self.assertEqual(r.failures, 1)
+
+    def test_connection_failure_without_note_says_so(self) -> None:
+        """没有原因备注时也不能只留一个 0，那看起来像程序 bug。"""
+        r = _relay({"1.m3u8": [(0, "")]})
+        with self.assertRaises(RelayError) as ctx:
+            r.playlist("cctv6")
+        self.assertIn("连不上", str(ctx.exception))
 
 
 class SegmentRetryTest(unittest.TestCase):

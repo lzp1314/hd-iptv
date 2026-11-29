@@ -254,20 +254,34 @@ async function loadStatus() {
           `上游正在按 IP 限流，约 ${blocked} 秒内会放慢去要新地址的节奏（避免越要越死）。` +
           "正在播的台会用上一份清单顶住，卡一下会自动接回来；这时候连着切台更容易卡。";
       } else if (relay.failures > 0) {
-        const detail = (relay.errors && relay.errors[0]) ? `（${relay.errors[0]}）` : "";
-        const proxy = relay.mode === "proxy";
+        // 这三类失败的成因完全不一样，以前一律写成「上游拒绝过 N 次」，还会把
+        // 最近一次的原始文案直接塞进括号里（比如「上游返回 200」）——看起来
+        // 像「拒绝了 17 次，返回的却是 200」，自相矛盾。按成因分别说话。
+        const latest = (relay.errors && relay.errors[0]) || "";
+        const throttled = /40[13]\b|417/.test(latest);
+        const blank = /空内容/.test(latest);
+        const offline = /返回 0/.test(latest);
+        const why = throttled
+          ? "这类是上游明确拒了，基本是出口速率超了——把「清单刷新」调到 8~10 秒、别连着切台，比换播放方式管用。"
+          : blank
+            ? "空清单是节点刚切换或回源没拿到内容，再要一次通常就有；连着出现才需要换票。"
+            : offline
+              ? "连不上是本机到这个节点没建起连接（不是限流），会自动换入口、换票，几秒内恢复。"
+              : "正在用上一份清单续供，卡一下会自己接回来。";
         // 解析失败不占 failures（那是本机的事），但两类同时出现时也不能被
-        // 「上游拒绝」这一句盖住——三种原因要修的地方完全不同。
+        // 上面那句盖住——三种原因要修的地方完全不同。
         const dnsHint = relay.dns_failures > 0
           ? ` 另有 ${relay.dns_failures} 次本机域名解析失败（请求没发出去），先把容器的 DNS 换成 223.5.5.5。`
           : "";
+        // 「发了略旧的清单」是每一轮刷新迟到都会做的正常动作，不是失败次数，
+        // 不能写成「其中 N 次」——那会让人以为 N 是 failures 的子集（出现过 43 > 17）。
+        const staleHint = relay.stale_served > 0
+          ? `另外有 ${relay.stale_served} 次先发了略旧的清单顶着（正常节奏，不计入失败）。`
+          : "";
         banner.hidden = false;
         banner.textContent =
-          `取清单时上游拒绝过 ${relay.failures} 次${detail}，其中 ${relay.stale_served || 0} 次用上一份清单顶住了。` +
-          (proxy
-            ? "当前是「经本机转发」模式。被拒基本是出口速率超了——把「清单刷新」调到 10~12 秒、别连着切台，比改播放方式有用。"
-            : "分片由播放器直连 CDN；央视频、咪咕仍按模块设置走本机转发，不受这里影响。") +
-          dnsHint;
+          `取清单累计失败 ${relay.failures} 次${latest ? `，最近一次是「${latest}」` : ""}。` +
+          why + staleHint + dnsHint;
       } else if (relay.dns_failures > 0) {
         // 本机解析失败和上游拒绝是两件事：请求一个字节都没发出去，
         // 等解封、换 IP 都没有用，该查的是 NAS 自己的 DNS。
