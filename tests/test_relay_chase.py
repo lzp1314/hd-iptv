@@ -1,0 +1,278 @@
+"""按序号主动追片（B 方案）。
+
+CCTV-6 的短板是「一片 3 秒、清单只列 3 片」——一共 9 秒内容，而同一个清单地址
+连取几次就 403。于是老逻辑每 5 秒刷一次清单、每十几秒换一次入口、每分钟换好几
+张票，403 计数全是自己刷出来的。
+
+这里锁住新的那条路：窗口里有新片就按序号把下一片追回来接到尾部，清单刷新退化
+成「一分钟一次续票」。同时锁住三条自律——追不到要安静停下、连续失手要冷却、
+非央视频不追（追回来没人用）。
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import unittest
+
+from iptvhd.relay import Relay, _Window
+
+TOKEN = "https://hlsliveali-cdn.ysp.cctv.cn/TOKEN"
+HEAD = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:3"]
+
+
+def _segs(start: int, count: int, each: float = 3.0) -> list[tuple[float, str, str, bool]]:
+    return [
+        (each, f"{TOKEN}/seg-{start + i}.ts?svrtime=1786524272", "", False)
+        for i in range(count)
+    ]
+
+
+def _window(start: int = 100, count: int = 3, each: float = 3.0, now: float | None = None) -> _Window:
+    w = _Window()
+    w.feed(HEAD, start, _segs(start, count, each), now if now is not None else time.time())
+    return w
+
+
+class BridgeTest(unittest.TestCase):
+    """短分片台没有 SEGMENT_RANGE 标签时的缺口补齐。
+
+    追片让窗口一直贴着直播走，但每 45 秒仍要刷一次清单续票。那时清单常常比
+    窗口快一两片——补不回来就会整窗重建、给播放器一个 DISCONTINUITY。
+    """
+
+    def _numbers(self, w: _Window) -> list[int]:
+        return [int(re.search(r"-(\d+)\.ts", s[1]).group(1)) for s in w.segs]
+
+    def test_bridges_one_segment_gap(self) -> None:
+        w = _window(start=100, count=3)
+        w.feed(HEAD, 104, _segs(104, 3), time.time())   # 缺 103
+        self.assertEqual(self._numbers(w), list(range(100, 107)))
+        self.assertFalse(w.segs[0][3], "补得上就不该有 DISCONTINUITY")
+
+    def test_bridges_three_segment_gap(self) -> None:
+        w = _window(start=100, count=3)
+        w.feed(HEAD, 106, _segs(106, 3), time.time())   # 缺 103~105
+        self.assertEqual(self._numbers(w), list(range(100, 109)))
+
+    def test_refuses_big_gap_without_range_tag(self) -> None:
+        """没有留存范围作护栏：缺太多就只能重建，别自己编一堆地址。"""
+        w = _window(start=100, count=3)
+        w.feed(HEAD, 109, _segs(109, 3), time.time())   # 缺 6 片
+        self.assertEqual(self._numbers(w), [109, 110, 111])
+        self.assertTrue(w.segs[0][3], "重建后首片要带 DISCONTINUITY")
+
+
+class ChaseNext(unittest.TestCase):
+    def test_points_at_next_sequence(self) -> None:
+        w = _window(start=100, count=3)
+        plan = w.chase_next()
+        self.assertIsNotNone(plan)
+        number, proto, each = plan
+        self.assertEqual(number, 103)
+        self.assertIn("seg-102.ts", proto)
+        self.assertAlmostEqual(each, 3.0)
+
+    def test_none_without_numbered_name(self) -> None:
+        """序号猜不出来就别追——猜错会让整条时间轴错位。"""
+        w = _Window()
+        w.feed(HEAD, 0, [(3.0, "https://example.com/a/b.ts", "", False)], time.time())
+        self.assertIsNone(w.chase_next())
+
+    def test_none_when_name_number_disagrees_with_window(self) -> None:
+        """文件名里的序号和窗口算出来的对不上（换过 CDN 基准），不追。"""
+        w = _window(start=100, count=3)
+        w.seq0 = 500  # 人为把窗口序号推歪
+        self.assertIsNone(w.chase_next())
+
+    def test_none_on_empty_window(self) -> None:
+        self.assertIsNone(_Window().chase_next())
+
+
+class AppendChased(unittest.TestCase):
+    def test_appends_and_advances_output(self) -> None:
+        w = _window(start=100, count=3)
+        before = w.first_out
+        nxt = f"{TOKEN}/seg-103.ts?svrtime=1786524272"
+        ok = w.append_chased(w.segs[-1][1], nxt, 3.0, time.time())
+        self.assertTrue(ok)
+        self.assertEqual(len(w.segs), 4)
+        self.assertEqual(w.segs[-1][1], nxt)
+        # 对外序号只会往前，绝不回退
+        self.assertEqual(w.first_out, before)
+        self.assertEqual(w.out[-1], before + 3)
+        self.assertEqual(w.chased, 1)
+
+    def test_rejects_when_window_moved(self) -> None:
+        """追片回来时窗口已经并过新清单：这一片多半重复，丢掉。"""
+        w = _window(start=100, count=3)
+        stale_proto = w.segs[-1][1]
+        w.feed(HEAD, 103, _segs(103, 3), time.time())  # 窗口往前滚了
+        ok = w.append_chased(stale_proto, f"{TOKEN}/seg-103.ts?svrtime=1", 3.0, time.time())
+        self.assertFalse(ok)
+        self.assertEqual(w.chased, 0)
+
+    def test_keeps_window_bounded(self) -> None:
+        from iptvhd.relay import _WINDOW_SEGMENTS
+
+        w = _window(start=100, count=_WINDOW_SEGMENTS)
+        proto = w.segs[-1][1]
+        number = w.seq0 + len(w.segs)
+        w.append_chased(proto, f"{TOKEN}/seg-{number}.ts?svrtime=1", 3.0, time.time())
+        self.assertEqual(len(w.segs), _WINDOW_SEGMENTS)
+        # 裁掉首片之后 seq0 跟着前进，chase_next 才不会一直指向老序号
+        self.assertEqual(w.seq0, 101)
+        self.assertEqual(w.chase_next()[0], 101 + _WINDOW_SEGMENTS)
+
+
+class Scripted(Relay):
+    """按脚本返回分片响应：``script`` 的 key 是文件名里的序号。"""
+
+    def __init__(self, statuses: dict[int, int] | None = None, **options) -> None:
+        super().__init__(lambda slug: (f"{TOKEN}/1.m3u8", "qqlive"), **options)
+        self.statuses = statuses or {}
+        self.fetched: list[str] = []
+        self.chase_requested: list[str] = []
+
+    def _fetch(self, url, ua, *, timeout=None):  # noqa: ANN001 - 测试替身
+        self.fetched.append(url)
+        name = url.rsplit("/", 1)[-1]
+        try:
+            number = int(name.split("-")[-1].split(".")[0])
+        except (IndexError, ValueError):
+            number = -1
+        status = self.statuses.get(number, 200)
+        body = b"\x47" * 188 if status == 200 else b""
+        return status, {"Content-Type": "video/mp2t"}, body, url
+
+    chase_requested: list[str]
+
+    def _ensure_chase_loop(self, slug: str) -> None:
+        """测试里不真的起线程：这里只验调度决策，追片本身由 ChaseOne 覆盖。"""
+        self.chase_requested.append(slug)
+
+
+def _relay(statuses: dict[int, int] | None = None, **options) -> Scripted:
+    options.setdefault("warm", False)
+    return Scripted(statuses, **options)
+
+
+def _attach(relay: Relay, slug: str = "cctv6", start: int = 100, count: int = 3,
+            age: float = 0.0) -> _Window:
+    """塞一个已经攒了几片的窗口进去，``age`` 是「最后一片多久之前」。"""
+    w = _window(start=start, count=count, now=time.time() - age)
+    with relay._lock:
+        relay._windows[slug] = w
+        relay._active[slug] = time.time()
+    return w
+
+
+def _arm(relay: Relay, slug: str = "cctv6") -> None:
+    """把追片时刻表拨到过去，等价于「这个台已经追了一阵、这片该追了」。"""
+    relay._chase_due[slug] = time.time() - 0.5
+
+
+class ChaseOwns(unittest.TestCase):
+    def test_owns_channel_when_ready(self) -> None:
+        relay = _relay()
+        w = _attach(relay, age=3.0)
+        self.assertTrue(relay._chase_owns("cctv6", w, time.time()))
+
+    def test_first_sight_arms_the_schedule(self) -> None:
+        """第一次看到这个台：最后一片刚拿到，下一片要等一片的时长。"""
+        relay = _relay()
+        _attach(relay, age=0.2)
+        relay._chase_one("cctv6")
+        # 这一拍只是把时刻表排上，不该立刻去要一片
+        self.assertEqual(relay.fetched, [])
+        self.assertGreater(relay._chase_due["cctv6"], time.time() + 2.0)
+
+    def test_schedule_does_not_drift(self) -> None:
+        """时间表按「加一片」前进，不按「现在」重置——这是误差不累积的关键。"""
+        relay = _relay()
+        _attach(relay, age=3.0)
+        base = time.time() - 0.5
+        relay._chase_due["cctv6"] = base
+        relay._chase_one("cctv6")
+        # 追完一片，时刻表只往前挪 3 秒（等于一片），不会追到 now 上
+        self.assertAlmostEqual(relay._chase_due["cctv6"], base + 3.0, places=1)
+
+    def test_hands_back_after_refresh_window(self) -> None:
+        """太久没真正见过上游清单：让路刷一次续票（票约 110 秒过期）。"""
+        relay = _relay()
+        w = _attach(relay)
+        w.fed_at = time.time() - 100.0
+        self.assertFalse(relay._chase_owns("cctv6", w, time.time()))
+
+    def test_never_chases_non_ysp(self) -> None:
+        """direct 模式下别的源由播放器直连，追回来没人用，纯烧出口。"""
+        relay = _relay()
+        w = _Window()
+        w.feed(HEAD, 0, [(3.0, "https://example.com/seg-10.ts", "", False)], time.time() - 5)
+        with relay._lock:
+            relay._windows["other"] = w
+        self.assertFalse(relay._chase_owns("other", w, time.time()))
+
+    def test_respects_cooldown(self) -> None:
+        relay = _relay()
+        w = _attach(relay, age=5.0)
+        relay._chase_cool["cctv6"] = time.time() + 30
+        self.assertFalse(relay._chase_owns("cctv6", w, time.time()))
+
+
+class ChaseOne(unittest.TestCase):
+    def test_success_extends_window_and_warms_cache(self) -> None:
+        relay = _relay()
+        w = _attach(relay, age=3.0)
+        _arm(relay)
+        proto = w.segs[-1][1]
+        relay._chase_one("cctv6")
+        self.assertEqual(relay.chased, 1)
+        self.assertEqual(len(w.segs), 4)
+        self.assertIn("seg-103.ts", w.segs[-1][1])
+        self.assertNotEqual(w.segs[-1][1], proto)
+        # 追回来的片同时进了分片缓存，播放器要这一片时直接命中
+        self.assertTrue(relay._segments.peek(w.segs[-1][1]))
+
+    def test_failure_is_quiet_and_cools_down_after_three(self) -> None:
+        """追不到是常态（那片还没生成）：不记失败、不重试，连失三次才停手。"""
+        relay = _relay(statuses={103: 404, 104: 404, 105: 404, 106: 404})
+        w = _attach(relay, age=3.0)
+        _arm(relay)
+        for _ in range(3):
+            relay._chase_one("cctv6")
+        self.assertEqual(relay.chased, 0)
+        self.assertEqual(len(w.segs), 3)          # 窗口没被污染
+        self.assertEqual(relay.failures, 0)       # 没算进「上游拒绝」
+        self.assertGreater(relay._chase_cool.get("cctv6", 0.0), time.time())
+
+    def test_single_shot_no_retry(self) -> None:
+        relay = _relay(statuses={103: 403})
+        _attach(relay, age=3.0)
+        _arm(relay)
+        relay._chase_one("cctv6")
+        self.assertEqual(len(relay.fetched), 1)
+
+
+class SweepPrefersChase(unittest.TestCase):
+    def test_no_manifest_refresh_while_chasing(self) -> None:
+        """只要归追片管，就不排清单刷新——刷清单才是换票和 403 的来源。"""
+        relay = _relay()
+        _attach(relay, age=6.0)
+        _arm(relay)
+        relay._sweep()
+        lists = [u for u in relay.fetched if u.endswith(".m3u8")]
+        self.assertEqual(lists, [])
+        self.assertEqual(relay.chase_requested, ["cctv6"])
+
+    def test_falls_back_to_refresh_when_cooled(self) -> None:
+        relay = _relay()
+        _attach(relay, age=6.0)
+        _arm(relay)
+        relay._chase_cool["cctv6"] = time.time() + 60
+        relay._sweep()
+        self.assertTrue(any(u.endswith(".m3u8") for u in relay.fetched))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -154,6 +154,7 @@ CHANNEL_BY_SLUG = {row[0]: row for row in CHANNELS}
 
 # iretcode 的含义，用于给出能看懂的日志
 _ERR_HINT = {
+    8: "频道瞬时无信号（节目切换空档），会立刻重试",
     12: "应版权方要求暂停提供（平台授权问题，无法绕过）",
     14: "请求格式被拒绝（协议可能已变更）",
     25: "需要登录（该频道匿名接口不开放）",
@@ -246,6 +247,18 @@ class YspError(RuntimeError):
 
 class YspUnavailable(YspError):
     """频道被平台限制，重试也没用。"""
+
+
+class YspTransient(YspError):
+    """上游说这个频道**此刻**没有信号，但过一两秒可能就有了（iretcode=8）。
+
+    和 ``YspUnavailable`` 的区别在于「该不该再问」：那个是授权没了，问一百次
+    也是同一句话；这个是节目切换的空档——用户现场的表现就是「点进去报
+    iretcode=8，退出来重进又好了」，说明它自己会恢复。
+
+    所以这类失败要**原地、立刻、同一条路**再问一次，而不是睡 1.2 秒或者换
+    地址族：空档只有一两秒，等完反而错过了。
+    """
 
 
 # --------------------------------------------------------------------------- #
@@ -412,8 +425,13 @@ def play_info(
     code = int(data.get("iretcode", -1))
     if code != 0:
         hint = _ERR_HINT.get(code, str(data.get("errinfo") or ""))
-        cls = YspUnavailable if code == 12 else YspError
-        raise cls(f"iretcode={code} {hint}")
+        if code == 12:
+            raise YspUnavailable(f"iretcode={code} {hint}")
+        if code == 8:
+            # 单独的异常类型，让 resolve 知道「这个值得立刻再问一次」，而不是
+            # 当成「这条路不行」去换地址族、睡 1.2 秒（见 YspTransient）。
+            raise YspTransient(f"iretcode={code} {hint}")
+        raise YspError(f"iretcode={code} {hint}")
     return data
 
 
@@ -536,6 +554,22 @@ def resolve(
     shared = client or HttpClient(
         user_agent=UA, timeout=10, retries=2, force_ipv4=force_ipv4, ip_mode=base_mode
     )
+    def _fetch_info(client, mode: str) -> dict:
+        """要一次播放信息；遇到 iretcode=8 原地多问一次。
+
+        为什么单独提出来：``YspTransient`` 的意思是「这一秒没信号」，不是
+        「这条路不行」。等 1.2 秒再换地址族，等于在空档结束后才回来问，白等；
+        原地立刻再问一次，实测多半就恢复。
+        """
+        try:
+            return play_info(
+                cnlid, livepid, defn, client, force_ipv4=force_ipv4, ip_mode=mode
+            )
+        except YspTransient:
+            return play_info(
+                cnlid, livepid, defn, client, force_ipv4=force_ipv4, ip_mode=mode
+            )
+
     last = "获取播放信息失败"
     for round_no in range(max(1, attempts)):
         mode = _round_mode(base_mode, round_no)
@@ -546,9 +580,7 @@ def resolve(
         if mode != base_mode and isinstance(shared, HttpClient):
             use_client = shared.with_mode(mode)
         try:
-            info = play_info(
-                cnlid, livepid, defn, use_client, force_ipv4=force_ipv4, ip_mode=mode
-            )
+            info = _fetch_info(use_client, mode)
         except YspUnavailable:
             raise
         except YspError as exc:

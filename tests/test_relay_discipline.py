@@ -675,15 +675,36 @@ class BridgeSkippedTest(unittest.TestCase):
         self.assertEqual(len(window.segs), 3)
         self.assertTrue(window.segs[0][3])
 
-    def test_no_range_tag_means_no_bridging(self):
-        """没有 RANGE 标签（运营商、聚合源）就照旧重建，别拿序号瞎拼地址。"""
+    def test_no_range_tag_still_bridges_small_gap(self):
+        """没有 RANGE 标签也补得回一两片。
+
+        CCTV-6 这类短分片台的清单没有 ``EXT-QQHLS-SEGMENT_RANGE``。以前一律
+        不补，于是清单只要比窗口快一两片就整窗重建，给播放器一个
+        ``DISCONTINUITY``——解码器重置、画面顿一下。追片上线后窗口一直贴着
+        直播走，每 45 秒刷一次清单时正好会撞上这一两片的差，所以这里必须补。
+
+        「拿序号瞎拼地址」的顾虑由两条护栏兜住：只补 3 片、且追片已经实测过
+        同票下「序号加一可取」。
+        """
         from iptvhd.relay import _Window
 
         window = _Window()
         plain = ["#EXTM3U", "#EXT-X-TARGETDURATION:5"]
         window.feed(plain, 99, self._segs(99), 1.0)
         window.feed(plain, 104, self._segs(104), 2.0)
+        self.assertEqual(len(window.segs), 8, "3 片 + 补回 2 片 + 新 3 片")
+        self.assertIn("https://h.example/t/stream-102.ts", [s[1] for s in window.segs])
+
+    def test_no_range_tag_rebuilds_on_big_gap(self):
+        """缺太多（没有留存范围作护栏）就老实重建，别自己编一串地址。"""
+        from iptvhd.relay import _Window
+
+        window = _Window()
+        plain = ["#EXTM3U", "#EXT-X-TARGETDURATION:5"]
+        window.feed(plain, 99, self._segs(99), 1.0)
+        window.feed(plain, 110, self._segs(110), 2.0)   # 缺 8 片
         self.assertEqual(len(window.segs), 3)
+        self.assertTrue(window.segs[0][3])
 
 
 class SegmentSingleFlightTest(unittest.TestCase):

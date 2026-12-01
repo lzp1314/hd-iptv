@@ -474,6 +474,41 @@ _PREFETCH_EVERY = 5.0      # 有人在看时，后台每隔这么久替播放器
 _ACTIVE_FOR = 15.0         # 这么久没人要清单就认为没人看，停止预取
 _FROZEN_AFTER = 10.0       # 分片序号这么久没往前滚，判定上游冻住
 
+# —— 按序号主动追片 ——
+#
+# CCTV-6 这类台的结构短板：一片只有 3 秒、清单只列 3 片，一共 **9 秒**内容
+# （CCTV-1 是 3×5=15 秒）。而「同一个清单地址连取 2~5 次就开始 403」，于是
+# 每 5 秒刷一次清单、每十几秒换一次入口、每分钟换好几张票——403 计数被我们
+# 自己顶起来，面板上看着像「上游一直在拒绝」，其实全是刷清单刷出来的。
+#
+# 2026-12-01 实测（本机直连央视频 CDN，CCTV-6 / CCTV-1 / CCTV-8 都验过）：
+# 同一张票下把文件名里的序号加一，等一片的时长再去取，**200**；连续追 21 片
+# （约 63 秒）全部 200，``svrtime`` 换成当前时间也能取。也就是说序号是单调、
+# 可预测的——根本不用等上游把新清单摆出来。
+#
+# 所以这里加一条路：窗口里有新片就按序号把下一片追回来，直接接到窗口尾部。
+# 播放器看到的是清单自己在往前滚，而**清单刷新可以从 5 秒一次退到一分钟一次
+# （只为续票）**——换票频率掉一个数量级，403 也跟着掉。
+#
+# 三条自律：
+# * 只在分片真的经本机转发时追（direct 模式下播放器直连 CDN，追回来没人用，
+#   纯属白烧出口带宽）；
+# * 追不到（403/404，说明那片 CDN 上还没生成）就**安静停下**，不重试、不记失败
+#   ——连续几次都追不到就冷却一分钟，回落到原来的清单刷新；
+# * 追片用的请求**只打一发**：不走镜像入口、不走重试。投机取巧的事不值得为它
+#   多打两个请求。
+_CHASE_REFRESH = 45.0   # 这么久没真正并进上游清单，就强制刷一次（主要为了续票）。
+                        # 试过放到 80 秒（票约 110 秒，理论还够），实测反而更差：
+                        # 追片靠的是「拿旧地址换序号」，票一老，连接层就开始零星
+                        # 失败（一轮 150 秒里 3 次 status 0、追片只追到 26 片）。
+                        # 45 秒时同样时长是零失败、42 片。
+_CHASE_MISS_MAX = 3     # 连续追不到几次就先停手
+_CHASE_COOLDOWN = 60.0  # 停手多久再试
+# 一次调度里最多连追几片。后台节拍是 1 秒、而一片只有 3 秒：只追一片的话
+# 每次都晚半秒，落后会**一片片累积**（实测 149 秒只推进 39 片，理论 50 片）。
+# 这里按「绝对时刻表」排期，落后了就一口气补几片，误差不再累积。
+_CHASE_BURST = 3
+
 # —— 换台预热 ——
 # 换到一个「没人看过」的台，第一份清单要现换票再取，两个串行往返约 0.3~0.6 秒，
 # 叠加播放器连本机、取首片、解码器初始化，就是换台那 1 秒的来源。这里让中转层
@@ -693,14 +728,21 @@ class _Window:
     免得窗口里的序号和内容错位——那会让播放器直接报错。
     """
 
-    __slots__ = ("head", "segs", "seq0", "at", "moved_at", "target", "out", "next_out")
+    __slots__ = ("head", "segs", "seq0", "at", "moved_at", "target", "out", "next_out",
+                 "fed_at", "chased", "chase_at")
 
     def __init__(self) -> None:
         self.head: list[str] = []
         self.segs: list[tuple[float, str, str, bool]] = []
         self.seq0 = -1
-        self.at = 0.0        # 上次并进清单的时间
+        self.at = 0.0        # 上次窗口内容更新的时间（清单并进来、或追片追到都算）
         self.moved_at = 0.0  # 上次出现新分片的时间（判断上游有没有冻住）
+        # 上次**真正并进一份上游清单**的时刻。追片也会刷新 ``at``，但追片是拿
+        # 旧地址换序号，票一到期（约 110 秒）签名就失效——所以得单留一本账，
+        # 「多久没真正见过上游清单」到点强制刷一次续票（见 _CHASE_REFRESH）。
+        self.fed_at = 0.0
+        self.chased = 0      # 靠猜序号追回来多少片（诊断用）
+        self.chase_at = 0.0  # 上次追片成功的时刻
         # 上游一片有多长（秒）。不同源的差别很大：聚合源常见 3~6 秒，运营商
         # IPTV 官方源是 10 秒。「多久没滚才算冻住」必须跟着它走，写死就会误判。
         self.target = 0.0
@@ -732,6 +774,7 @@ class _Window:
     def feed(self, head, seq, segs, now: float) -> bool:
         """并进一份新清单，返回是否出现了新分片。"""
         self.at = now
+        self.fed_at = now
         if head:
             self.head = head
         if segs:
@@ -797,12 +840,15 @@ class _Window:
         return added
 
     def _bridge(self, have: int, seq: int, head) -> bool:
-        """把 1~_BRIDGE_MAX 个缺口片接回窗口尾部；接不上返回 False。
+        """把缺口的几片接回窗口尾部；接不上返回 False。
 
-        能接的前提，缺一不可：
-        * 上游给了 ``EXT-QQHLS-SEGMENT_RANGE``（央视频 TS 清单有，其它源没有）；
-        * 缺的片还在 CDN 留存范围里（``kept <= have``），否则取也是 404；
-        * 窗口最后一片的地址形如 ``…-<序号>.ts``，且序号正好等于 ``have-1``。
+        能接的前提：
+        * 窗口最后一片的地址形如 ``…-<序号>.ts``，且序号正好等于 ``have-1``；
+        * 有 ``EXT-QQHLS-SEGMENT_RANGE`` 时，缺的片还得在 CDN 留存范围内
+          （``kept <= have``），否则取也是 404——这种最多补到 ``_BRIDGE_MAX`` 片；
+        * 没有那个标签时（CCTV-6 这类短分片台），只敢补 3 片：没有留存范围
+          作护栏，补多了就是自己编地址。但不补的代价更大——每次清单快一两片
+          就整窗重建、给播放器一个 ``DISCONTINUITY``，画面顿一下。
 
         补出来的片沿用同一主机、同一令牌，只换文件名里的序号——实测同一 token
         下这么做能取到，CDN 不会因为文件名不同而拒。
@@ -811,10 +857,26 @@ class _Window:
         播放器按 EXTINF 排时间轴，实际 PTS 由 TS 自己带。
         """
         missing = seq - have
-        if not (1 <= missing <= _BRIDGE_MAX) or not self.segs:
+        if not self.segs or missing < 1:
             return False
         kept = _segment_range(head)
-        if kept <= 0 or kept > have:
+        if kept > 0:
+            if kept > have:
+                return False
+            limit = _BRIDGE_MAX
+        else:
+            # 没有 ``EXT-QQHLS-SEGMENT_RANGE`` 标签的清单（CCTV-6 这类）以前
+            # **一律不补**，于是清单只要比窗口快一两片就整窗重建，给播放器一个
+            # ``DISCONTINUITY``——解码器重置、画面顿一下。这正是短分片台每
+            # 45 秒抖一次的来源。
+            #
+            # 没有标签不等于取不到：这些台的 CDN 同样留 11 片（约 33 秒），
+            # 缺一两片稳稳在留存之内；追片本身也验证过「序号加一可取」。所以
+            # 缺得少时照样补，只是不敢像有标签那样补满 10 片——没有留存范围
+            # 作护栏，补多了就是自己编地址。4 片 = 12 秒，而这类台的 CDN 实测
+            # 留 11 片（33 秒），还在里面。
+            limit = 4
+        if missing > limit:
             return False
         duration, uri, _stamp, _disc = self.segs[-1]
         match = re.search(r"-(\d+)\.ts(?:\?|$)", uri)
@@ -828,6 +890,50 @@ class _Window:
             self.segs.append((each, uri.replace(stem, f"-{number}.ts", 1), "", False))
             self.out.append(self.next_out)
             self.next_out += 1
+        return True
+
+    # ---- 按序号主动追片（见 _CHASE_REFRESH 那段说明）----
+    def chase_next(self) -> tuple[int, str, float] | None:
+        """下一片该追的 ``(上游序号, 原型地址, 片长)``；追不了返回 None。
+
+        只认「窗口最后一片的文件名里带 ``-<序号>.ts``，且这个序号正好等于窗口
+        算出来的序号」这一种情况。对不上就不追——宁可回去刷清单，也不能把
+        猜错的序号发给播放器，那会让整条时间轴错位。
+        """
+        if not self.segs:
+            return None
+        duration, uri, _stamp, _disc = self.segs[-1]
+        expected = self.seq0 + len(self.segs) - 1
+        if expected < 0:
+            return None
+        match = re.search(r"-(\d+)\.ts(?:\?|$)", uri)
+        if not match or int(match.group(1)) != expected:
+            return None
+        each = duration if duration > 0 else self.target
+        if not (0.5 <= each <= 15.0):
+            return None
+        return expected + 1, uri, each
+
+    def append_chased(self, proto: str, uri: str, each: float, now: float) -> bool:
+        """把追回来的一片接到窗口尾部；窗口这段时间里已经动过就丢弃。
+
+        ``proto`` 是发起追片时窗口最后一片的地址。请求是异步的，回来时窗口
+        可能已经并进过一份新清单——那种情况下这一片多半是重复的，直接丢掉，
+        不要把序号顶歪。
+        """
+        if not self.segs or self.segs[-1][1] != proto:
+            return False
+        self.segs.append((each, uri, "", False))
+        self.out.append(self.next_out)
+        self.next_out += 1
+        self.moved_at = now
+        self.at = now
+        self.chase_at = now
+        self.chased += 1
+        while len(self.segs) > _WINDOW_SEGMENTS:
+            self.segs.pop(0)
+            self.out.pop(0)
+            self.seq0 += 1
         return True
 
     def _rebase(self, segs) -> None:
@@ -1160,6 +1266,9 @@ class Relay:
         self._stuck_note: dict[str, float] = {}               # slug -> 上次报告冻住的时间
         self._stuck_streak: dict[str, int] = {}               # slug -> 连续几次判定冻住
         self._reticket_at: dict[str, float] = {}              # slug -> 上次为「冻住」换票的时间
+        # slug -> 连续几次撞上 iretcode=8（节目切换空档）。只用来决定这次歇多久，
+        # 见 _mark_failed 里那条分支——它不是「台坏了」，是「这会儿没信号」。
+        self._transient_hits: dict[str, int] = {}
         # 每个台上一次请求时刻。用来判断「真的有播放器在看」：两次请求间隔
         # 落在 (_PLAYING_MIN_GAP, _PLAYING_WINDOW] 才算，扫台碰不到这个区间。
         self._hits: dict[str, float] = {}
@@ -1206,6 +1315,24 @@ class Relay:
         self._prefetch_pause_until = 0.0    # 预取碰到 403 就先停一会儿，别加剧
         self.prefetched = 0                 # 预取成功放进缓存的次数（诊断）
         self.prefetch_failed = 0            # 预取失败次数（只统计，不算进的 failures）
+        # ---- 按序号主动追片（见 _CHASE_REFRESH 那段说明）----
+        # 和上面的分片预取是两件事：预取只取「清单里已经列出来的下一片」，绝不
+        # 越过直播边缘；追片是**自己把序号加一**去要一片还没被列出来的，用来把
+        # 9 秒的短窗口持续撑满。所以线程、失败计数都分开记。
+        #
+        # 一个在播台一条线程：追片要按「一片一片」的节奏精确落地，交给 1 秒节拍
+        # 的后台轮询会慢成 3.8 秒一片（见 _chase_loop 的说明）。在播台通常只有
+        # 一两个，线程数可控；台一停播线程自己退出。
+        self._chase_threads: dict[str, threading.Thread] = {}
+        self._chase_lock = threading.Lock()
+        self._chase_miss: dict[str, int] = {}     # slug -> 连续追不到几次
+        self._chase_cool: dict[str, float] = {}   # slug -> 追片冷却到期
+        # slug -> 下一片该去要的**绝对**时刻。不用「距上次多久」，是因为那会
+        # 把每次的调度误差累加进去：一片 3 秒、每次晚半秒，十片就落后五秒。
+        self._chase_due: dict[str, float] = {}
+        self.chased = 0                           # 追片成功次数（诊断）
+        self.chase_failed = 0                     # 追片失败次数（只统计）
+        self._chase_on = str(os.environ.get("HDIPTV_CHASE", "1")).strip() not in ("0", "off", "false")
         self._prefetch_on = str(os.environ.get("HDIPTV_SEG_PREFETCH", "1")).strip() not in ("0", "off", "false")
         # 最近向上游要分片的时刻（只记真正发出去的，命中缓存不算）。
         # 面板上「上游取片/分」就是它的长度：一台设备正常播放约 15 次/分，
@@ -1651,6 +1778,10 @@ class Relay:
             self._reticket_at.pop(slug, None)
             self._hits.pop(slug, None)
             self._next_try.pop(slug, None)
+            self._chase_miss.pop(slug, None)
+            self._chase_cool.pop(slug, None)
+            self._chase_due.pop(slug, None)
+            self._transient_hits.pop(slug, None)
             self._retry_hits.pop(slug, None)
             self._blackout.pop(slug, None)
             self._refreshing.discard(slug)
@@ -1769,6 +1900,14 @@ class Relay:
                     self._next_try[slug] = max(
                         self._next_try.get(slug, 0.0), now + (12.0 if dns else 5.0)
                     )
+                elif "iretcode=8" in message:
+                    # 节目切换的空档：**不是**「这个台坏了」，上游自己会恢复。
+                    # 播放器报错重开时会连打好几次，所以给个几秒的间歇；但绝不
+                    # 用 403 那条退避（分钟级），那会把一两秒的空档变成十几秒黑屏。
+                    # 逐次拉长到 15 秒封顶：真停播了也不至于每秒一枪。
+                    hits = self._transient_hits.get(slug, 0) + 1
+                    self._transient_hits[slug] = hits
+                    self._next_try[slug] = now + min(3.0 * hits, 15.0)
 
     def _cool_all_forbidden(self, slug: str) -> None:
         """主备入口同时 403：本机出口被限流，这个台 30 秒内一枪不打。
@@ -1802,6 +1941,10 @@ class Relay:
             "prefetched": self.prefetched,
             "prefetch_failed": self.prefetch_failed,
             "prefetch_paused": max(0, round(self._prefetch_pause_until - time.time())),
+            # 按序号追片：追回多少片、追空多少片。追回数在涨、清单刷新次数在掉，
+            # 就说明这条路在干活（见 _CHASE_REFRESH 那段说明）。
+            "chased": self.chased,
+            "chase_failed": self.chase_failed,
         })
         return {
             "mode": self._mode,
@@ -2291,6 +2434,13 @@ class Relay:
             # 取到了就清零：退避次数只统计「连续」失败，恢复后立刻回到 2 秒起。
             self._retry_hits.pop(slug, None)
             self._next_try.pop(slug, None)
+            # 新清单能并进来，说明上游确实在往前走，追片的失手计数作废重来。
+            self._chase_miss.pop(slug, None)
+            self._transient_hits.pop(slug, None)
+            # 刚拿到一份上游清单 = 窗口已经站在最新位置上，追片时刻表跟着重新
+            # 对齐。不对齐的话，冷却/断流之后恢复时会「欠」一大笔账，一口气补追
+            # 一堆 CDN 上根本没有的序号，反而把自己打进追片冷却。
+            self._chase_due[slug] = now + max(1.0, window.target or 3.0)
         if not moved:
             self._note_frozen(slug, window, now)
         else:
@@ -2347,7 +2497,11 @@ class Relay:
             for url, until in list(self._entry_bad.items()):
                 if until <= now:
                     self._entry_bad.pop(url, None)
+            for cooled, until in list(self._chase_cool.items()):
+                if until <= now:
+                    self._chase_cool.pop(cooled, None)
             due = []
+            chase = []
             for slug in self._active:
                 window = self._windows.get(slug)
                 raw = self._raw.get(slug)
@@ -2357,6 +2511,13 @@ class Relay:
                     last = raw[0]
                 else:
                     last = 0.0
+                # 追片优先。这个台只要还归追片管，就**完全不排清单刷新**——
+                # 清单刷新才是换票和 403 的来源，追片能顶住就别去刷。（票约 110
+                # 秒过期，``_chase_owns`` 会在「太久没真正见过上游清单」时主动
+                # 交还控制权，让下面这段刷一次续票。）
+                if self._chase_owns(slug, window, now):
+                    chase.append(slug)
+                    continue
                 # 刷新间隔要保证「这次刷新滚过的片数 ≤ 窗口现有片数 - 1」，
                 # 否则新清单的起始序号会越过窗口末尾，中间缺的那片补不回来
                 # （CCTV-6 没有 SEGMENT_RANGE 标签，_bridge 直接失效），只能整窗
@@ -2370,6 +2531,8 @@ class Relay:
                         gap = min(gap, max(1.0, step * (len(window.segs) - 1)))
                 if now - last >= gap:
                     due.append(slug)
+        for slug in chase:
+            self._ensure_chase_loop(slug)
         for slug in due:
             self._prefetch(slug)
 
@@ -2427,6 +2590,150 @@ class Relay:
         except RelayError:
             return
         self._absorb(slug, text, base)
+
+    # ---------------- 按序号主动追片 ----------------
+    def _chase_owns(self, slug: str, window, now: float) -> bool:
+        """这个台现在归追片管吗。调用方必须持有 ``self._lock``。
+
+        「归追片管」是一句承诺：只要为真，``_sweep`` 就不再给这个台排清单刷新，
+        由追片线程按每片一片的节奏往前接。所以每条退出条件都要保守——拿不准就
+        交还控制权，走原来的清单刷新。
+        """
+        if not self._chase_on or not self._relay_ysp:
+            return False
+        if window is None or not window.segs:
+            return False
+        if self._chase_cool.get(slug, 0.0) > now:
+            return False
+        # 只有央视频的分片是本机转发（见 target()），追回来才有播放器会命中缓存。
+        # 别的源即使有序号可猜，追回来也只是白烧出口带宽。
+        if not _is_ysp_url(window.segs[-1][1]):
+            return False
+        if window.chase_next() is None:
+            return False
+        # 票大约 110 秒过期，追片是拿旧地址换序号，撑不到那么久。所以「太久没
+        # 真正并进一份上游清单」时主动让路，让 _sweep 去刷一次续票。
+        return now - window.fed_at < _CHASE_REFRESH
+
+    def _ensure_chase_loop(self, slug: str) -> None:
+        """给一个在播的台起追片线程（已经有了就不管）。"""
+        with self._chase_lock:
+            th = self._chase_threads.get(slug)
+            if th is not None and th.is_alive():
+                return
+            th = threading.Thread(
+                target=self._chase_loop, args=(slug,),
+                name=f"hd-iptv-chase-{slug}", daemon=True,
+            )
+            self._chase_threads[slug] = th
+        th.start()
+
+    def _chase_loop(self, slug: str) -> None:
+        """一个台一条追片线程：按绝对时刻表一片一片往前接。
+
+        **为什么不让 1 秒节拍的后台轮询来追**：一片只有 3 秒，轮询的量化误差
+        平均 0.5 秒/片，追片会稳定慢到 3.8 秒一片——窗口于是越来越落后，每
+        45 秒刷一次清单时就只能整窗重建、跳一片。实测 119 秒只推进 33 片
+        （理论 40 片）。这里自己 sleep 到点，误差是毫秒级。
+        """
+        try:
+            while True:
+                now = time.time()
+                with self._lock:
+                    window = self._windows.get(slug)
+                    active = now - self._active.get(slug, 0.0) <= _ACTIVE_FOR
+                    owns = active and self._chase_owns(slug, window, now)
+                    due = self._chase_due.get(slug, 0.0)
+                if not owns:
+                    return
+                wait = due - time.time()
+                if wait > 0:
+                    # 上限 1 秒：台一停播就及时退出，别让线程挂着空转。
+                    time.sleep(min(wait, 1.0))
+                    continue
+                try:
+                    self._chase_one(slug)
+                except Exception:  # noqa: BLE001 - 追片出差错绝不能影响播放
+                    self.chase_failed += 1
+                    time.sleep(0.5)
+        finally:
+            with self._chase_lock:
+                if self._chase_threads.get(slug) is threading.current_thread():
+                    self._chase_threads.pop(slug, None)
+
+    def _chase_one(self, slug: str) -> None:
+        """追片入口：落后就一口气补几片（见 _CHASE_BURST）。"""
+        for _ in range(_CHASE_BURST):
+            if not self._chase_step(slug):
+                return
+
+    def _chase_step(self, slug: str) -> bool:
+        """追一片，返回「时间表上还欠着就不用停」。
+
+        成功之后 ``_chase_due`` **往前挪一片**而不是挪到「现在」——这是误差不
+        累积的关键。后台是 1 秒节拍、一片只有 3 秒，把 due 设成 ``now + each``
+        的话，每次都会比上一片晚一点点，一百片下来就落后大半分钟。
+        """
+        with self._lock:
+            window = self._windows.get(slug)
+            if window is None:
+                return False
+            plan = window.chase_next()
+        if plan is None:
+            return False
+        number, proto, each = plan
+        if self._chase_due.get(slug, 0.0) <= 0.0:
+            # 第一次追这个台：最后一片刚拿到，下一片要等一片的时长。
+            self._chase_due[slug] = time.time() + each
+            return False
+        url = re.sub(r"-\d+\.ts", f"-{number}.ts", proto, count=1)
+        if url == proto:
+            return False
+        try:
+            _, ua = self.upstream(slug)
+        except RelayError:
+            ua = "qqlive"
+        started = time.time()
+        self._up_times.append(started)
+        # 只打一发：不走镜像入口、不重试。追不到多半是那片还没生成，多打两个
+        # 请求既没用又会把出口敲热。用短超时，别让它占着追片的节奏。
+        status, headers, body, _final = self._fetch(
+            url, ua, timeout=min(self._seg_timeout, 6.0)
+        )
+        now = time.time()
+        if status == 200 and body:
+            ctype = headers.get("Content-Type") or _guess_type(url)
+            self._segments.put(url, ctype, body)
+            with self._lock:
+                ok = window.append_chased(proto, url, each, now)
+                if ok:
+                    self.chased += 1
+                    self._chase_miss.pop(slug, None)
+                    self._chase_cool.pop(slug, None)
+                    self._chase_due[slug] = self._chase_due.get(slug, started) + each
+                hung = self._chase_due.get(slug, now) <= now
+            if not ok:
+                return False
+            # 时间表上还欠着（feed 一次滚过好几片、或者刚才晚了一拍）就继续追，
+            # 追上就自然停——追到 CDN 还没生成的那片会 404，那本身就是边界信号。
+            return hung
+        self.chase_failed += 1
+        with self._lock:
+            miss = self._chase_miss.get(slug, 0) + 1
+            self._chase_miss[slug] = miss
+            # 追不到：把时间表推后一点再来，别原地连打。
+            self._chase_due[slug] = now + max(1.0, each * 0.9)
+            if miss >= _CHASE_MISS_MAX:
+                self._chase_miss.pop(slug, None)
+                self._chase_cool[slug] = now + _CHASE_COOLDOWN
+                give_up = True
+            else:
+                give_up = False
+        if give_up:
+            # 连追几次都追不到：多半是序号不再是「加一」了（节目切换、编码器
+            # 重启）。停一分钟，这期间老老实实刷清单，别在这儿空转。
+            self._event(slug, "按序号追片连续追不到，改回刷清单", gap=60.0)
+        return False
 
     @staticmethod
     def _seq_of(text: str) -> int:
