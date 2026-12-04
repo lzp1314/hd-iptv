@@ -20,10 +20,16 @@ def failover_key(channel: Channel, lines_per_channel: int = 1) -> str:
 
     * 列表里只写一行。``lines_per_channel > 1`` 是用户主动要「手动切线路」，
       那时多行指向同一个地址反而没得切，保持原样；
-    * 至少有两条可用线路。只有一条的话换地址没有任何收益，只会把清单请求
-      从播放器挪到本机；
-    * 至少有一条是真地址（``http``）。全是「只登记了频道、播放时现换票」的
+    * **排第一的那条不是「强制直连」**。只有自定义源会设这个标记
+      （``custom.apply_mode`` 是唯一的赋值点），所以这一条只影响自定义源：
+      选了「强制直连」就是明确表态「播放器自己连这个地址，不要经本机」。
+      塌缩成 ``/live/c:`` 会把这个选择覆盖掉，而分组名仍显示自定义源，用户
+      只能看到地址莫名变成了 NAS——2026-12-04 外省用户报的就是这个；
+    * 至少有一条真地址（``http``）。全是「只登记了频道、播放时现换票」的
       那种，线路表里没有可比的东西，交给原来的解析器更省事。
+
+    剩下的「至少有两条可用线路」仍然保留：只有一条时换地址没有收益，只会
+    把清单请求从播放器挪到本机。
 
     满足条件时返回频道级 slug，列表里就写 ``/live/c:<频道名>.m3u8``。这个地址
     不随更新变化，播放器收藏的、正在播的都一直有效；具体走哪条线路由中转层
@@ -33,6 +39,9 @@ def failover_key(channel: Channel, lines_per_channel: int = 1) -> str:
         return ""
     usable = [s for s in channel.streams if s.url or s.slug]
     if len(usable) < 2:
+        return ""
+    # 「强制直连」优先于自动换线：用户的选择不能被优化掉。
+    if usable[0].direct:
         return ""
     if not any(str(s.url).lower().startswith("http") for s in usable):
         return ""

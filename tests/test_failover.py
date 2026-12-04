@@ -62,6 +62,59 @@ class TestFailoverKey(unittest.TestCase):
         self.assertEqual(writers.failover_key(_channel("A", 1, n_slug=1)), channel_slug("A", "测试"))
 
 
+def _stream(url: str = "", slug: str = "", source: str = "",
+            direct: bool = False, ua: str = "") -> Stream:
+    return Stream(url=url, slug=slug, source=source, direct=direct,
+                  user_agent=ua, ok=True)
+
+
+class TestDirectNeverCollapsed(unittest.TestCase):
+    """自定义源选了「强制直连」却被 failover 吞掉（2026-12-04 外省用户报的）。
+
+    现象：分组名还是「本地组播」，地址却变成 ``/live/c:…``。原因是
+    ``failover_key`` 只看线路条数，不看 ``direct``。
+    """
+
+    def test_direct_first_line_keeps_original_address(self):
+        """A：排第一的是强制直连，就不塌缩——用户的选择不能被优化掉。"""
+        ch = Channel(name="CCTV1", group="本地组播", streams=[
+            _stream("http://192.168.1.10:7080/udp/239.1.1.1:1234",
+                    source="本地组播", direct=True, ua="okhttp/3.12.0"),
+            _stream("", slug="m:624878395", source="咪咕视频"),
+        ])
+        self.assertEqual(writers.failover_key(ch), "")
+
+    def test_render_keeps_direct_url(self):
+        """端到端：直连的台写原地址，不能出现 /live/c:。"""
+        ch = Channel(name="CCTV1", group="本地组播", streams=[
+            _stream("http://192.168.1.10:7080/udp/239.1.1.1:1234",
+                    source="本地组播", direct=True),
+            _stream("", slug="m:624878395", source="咪咕视频"),
+        ])
+        text, _ = writers.render_m3u([ch], relay_base="http://192.168.1.10:9797")
+        self.assertIn("http://192.168.1.10:7080/udp/239.1.1.1:1234", text)
+        self.assertNotIn("/live/c:", text)
+
+    def test_non_direct_channel_still_fails_over(self):
+        """没标直连的台行为不变：多条线路照样塌缩。"""
+        ch = Channel(name="CCTV-1", group="运营商标清", streams=[
+            _stream("http://a.example/1.m3u8", source="运营商官方源"),
+            _stream("http://b.example/2.m3u8", source="运营商官方源"),
+        ])
+        self.assertEqual(writers.failover_key(ch),
+                         channel_slug("CCTV-1", "运营商标清"))
+
+    def test_only_custom_source_sets_direct(self):
+        """``direct`` 只有自定义源会设，所以上面那条只可能影响自定义源。"""
+        builtin = Channel(name="CCTV-6", group="咪咕视频", streams=[
+            _stream("http://a.example/1.m3u8", source="咪咕视频"),
+            _stream("", slug="m:1", source="咪咕视频"),
+        ])
+        self.assertFalse(any(s.direct for s in builtin.streams))
+        self.assertEqual(writers.failover_key(builtin),
+                         channel_slug("CCTV-6", "咪咕视频"))
+
+
 class TestRenderUsesChannelAddress(unittest.TestCase):
     def test_multi_line_channel_writes_one_stable_address(self):
         ch = _channel("CCTV-1", 3)
