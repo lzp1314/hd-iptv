@@ -497,11 +497,19 @@ _FROZEN_AFTER = 10.0       # 分片序号这么久没往前滚，判定上游冻
 #   ——连续几次都追不到就冷却一分钟，回落到原来的清单刷新；
 # * 追片用的请求**只打一发**：不走镜像入口、不走重试。投机取巧的事不值得为它
 #   多打两个请求。
-_CHASE_REFRESH = 45.0   # 这么久没真正并进上游清单，就强制刷一次（主要为了续票）。
-                        # 试过放到 80 秒（票约 110 秒，理论还够），实测反而更差：
-                        # 追片靠的是「拿旧地址换序号」，票一老，连接层就开始零星
-                        # 失败（一轮 150 秒里 3 次 status 0、追片只追到 26 片）。
-                        # 45 秒时同样时长是零失败、42 片。
+_CHASE_REFRESH = 45.0   # 这么久没真正并进上游清单，就顺手排一次续票。
+                        # 注意这是「排续票」，**不是**「让路停追」——见 _CHASE_STOP。
+                        # 试过 80 秒，实测更差：票一老，追片的连接层开始零星 status 0
+                        # （一轮 150 秒 3 次失败、只追到 26 片），45 秒时零失败、42 片。
+_CHASE_STOP = 100.0     # 追片的硬停线：这么久没续上票才交还控制权。
+                        # 票约 110 秒过期，留 10 秒余量。
+                        #
+                        # 以前硬停线就是 _CHASE_REFRESH（45 秒），实测有互锁：
+                        # 续票那一枪失败 → _next_try 退避 → 窗口 at 不更新 →
+                        # 超过 _STALE_MAX 判「死透」→ 退避升到 30 秒 →
+                        # 追片仍不接管（fed_at 没变）→ 整个台停摆最长 36 秒，
+                        # 而窗口只有 9 片 27 秒，必卡。2026-12-05 4 分钟实测抓到。
+_CHASE_RENEW_GAP = 10.0 # 两次续票尝试之间至少隔这么久，别每秒都排一次
 _CHASE_MISS_MAX = 3     # 连续追不到几次就先停手
 _CHASE_COOLDOWN = 60.0  # 停手多久再试
 # 一次调度里最多连追几片。后台节拍是 1 秒、而一片只有 3 秒：只追一片的话
@@ -1330,6 +1338,9 @@ class Relay:
         # slug -> 下一片该去要的**绝对**时刻。不用「距上次多久」，是因为那会
         # 把每次的调度误差累加进去：一片 3 秒、每次晚半秒，十片就落后五秒。
         self._chase_due: dict[str, float] = {}
+        # slug -> 下次可以再排一次「续票」的时刻。续票和追片现在是并行的：
+        # 续票失败不再让追片停，所以得有个节流，别每秒都排一次。
+        self._chase_renew_at: dict[str, float] = {}
         self.chased = 0                           # 追片成功次数（诊断）
         self.chase_failed = 0                     # 追片失败次数（只统计）
         self._chase_on = str(os.environ.get("HDIPTV_CHASE", "1")).strip() not in ("0", "off", "false")
@@ -1781,6 +1792,7 @@ class Relay:
             self._chase_miss.pop(slug, None)
             self._chase_cool.pop(slug, None)
             self._chase_due.pop(slug, None)
+            self._chase_renew_at.pop(slug, None)
             self._transient_hits.pop(slug, None)
             self._retry_hits.pop(slug, None)
             self._blackout.pop(slug, None)
@@ -2441,6 +2453,8 @@ class Relay:
             # 对齐。不对齐的话，冷却/断流之后恢复时会「欠」一大笔账，一口气补追
             # 一堆 CDN 上根本没有的序号，反而把自己打进追片冷却。
             self._chase_due[slug] = now + max(1.0, window.target or 3.0)
+            # 票已经刷新过了，续票节流清掉：下一次到 45 秒该排就排。
+            self._chase_renew_at.pop(slug, None)
         if not moved:
             self._note_frozen(slug, window, now)
         else:
@@ -2517,6 +2531,16 @@ class Relay:
                 # 交还控制权，让下面这段刷一次续票。）
                 if self._chase_owns(slug, window, now):
                     chase.append(slug)
+                    # 追片归它管**不等于**不用续票：票约 110 秒过期，到点顺手
+                    # 要一份新清单。这一枪失败也只是没中，追片继续顶着——以前
+                    # 「到点就让路」的写法会让续票失败直接演变成两边一起停摆，
+                    # 窗口 27 秒播完就卡（见 _CHASE_STOP）。
+                    if (
+                        now - window.fed_at >= _CHASE_REFRESH
+                        and now >= self._chase_renew_at.get(slug, 0.0)
+                    ):
+                        self._chase_renew_at[slug] = now + _CHASE_RENEW_GAP
+                        due.append(slug)
                     continue
                 # 刷新间隔要保证「这次刷新滚过的片数 ≤ 窗口现有片数 - 1」，
                 # 否则新清单的起始序号会越过窗口末尾，中间缺的那片补不回来
@@ -2611,9 +2635,12 @@ class Relay:
             return False
         if window.chase_next() is None:
             return False
-        # 票大约 110 秒过期，追片是拿旧地址换序号，撑不到那么久。所以「太久没
-        # 真正并进一份上游清单」时主动让路，让 _sweep 去刷一次续票。
-        return now - window.fed_at < _CHASE_REFRESH
+        # 票大约 110 秒过期，追片是拿旧地址换序号，撑不到那么久。所以超过
+        # ``_CHASE_STOP`` 就主动让路，让 _sweep 去刷一次续票。
+        #
+        # 硬停线**不能**等于续票点（_CHASE_REFRESH）：那会让「续票失败」直接
+        # 变成「追片也停」，窗口 27 秒播完就卡（见 _CHASE_STOP 注释）。
+        return now - window.fed_at < _CHASE_STOP
 
     def _ensure_chase_loop(self, slug: str) -> None:
         """给一个在播的台起追片线程（已经有了就不管）。"""

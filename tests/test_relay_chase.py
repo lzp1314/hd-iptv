@@ -274,5 +274,48 @@ class SweepPrefersChase(unittest.TestCase):
         self.assertTrue(any(u.endswith(".m3u8") for u in relay.fetched))
 
 
+class RenewWhileChasing(unittest.TestCase):
+    """续票和追片并行（2026-12-05 的 36 秒空档）。
+
+    以前 ``_CHASE_REFRESH`` 一个常量同时表示两件事：「该续票了」和「追片让路」。
+    于是续票那一枪失败 → ``_next_try`` 退避 → 窗口 ``at`` 不再更新 → 超过
+    ``_STALE_MAX`` 判「死透」→ 退避升到 30 秒，而追片因为 ``fed_at`` 没变
+    一直不接管。整个台停摆，窗口只有 27 秒内容，播放器就停在最后一帧。
+
+    现在续票点只负责「顺手排一次清单刷新」，追片要等到接近票过期才让路。
+    """
+
+    def test_still_owns_past_renew_point(self) -> None:
+        """过了 45 秒续票点，追片仍然接管——票还有一半寿命。"""
+        relay = _relay()
+        w = _attach(relay, age=60.0)
+        self.assertTrue(relay._chase_owns("cctv6", w, time.time()))
+
+    def test_hands_back_near_ticket_expiry(self) -> None:
+        relay = _relay()
+        w = _attach(relay, age=105.0)
+        self.assertFalse(relay._chase_owns("cctv6", w, time.time()))
+
+    def test_sweep_renews_without_stopping_chase(self) -> None:
+        relay = _relay()
+        _attach(relay, age=50.0)
+        _arm(relay)
+        relay._sweep()
+        self.assertEqual(relay.chase_requested, ["cctv6"], "追片不能停")
+        self.assertTrue(any(u.endswith(".m3u8") for u in relay.fetched),
+                        "到续票点要顺手排一次清单刷新")
+
+    def test_renew_is_throttled(self) -> None:
+        """续票是并行的了，得节流：10 秒内不重复排，不然每秒一枪。"""
+        relay = _relay()
+        _attach(relay, age=50.0)
+        _arm(relay)
+        relay._sweep()
+        first = len([u for u in relay.fetched if u.endswith(".m3u8")])
+        relay._sweep()
+        second = len([u for u in relay.fetched if u.endswith(".m3u8")])
+        self.assertEqual(first, second)
+
+
 if __name__ == "__main__":
     unittest.main()
