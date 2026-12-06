@@ -511,7 +511,18 @@ _CHASE_STOP = 100.0     # 追片的硬停线：这么久没续上票才交还控
                         # 而窗口只有 9 片 27 秒，必卡。2026-12-05 4 分钟实测抓到。
 _CHASE_RENEW_GAP = 10.0 # 两次续票尝试之间至少隔这么久，别每秒都排一次
 _CHASE_MISS_MAX = 3     # 连续追不到几次就先停手
-_CHASE_COOLDOWN = 60.0  # 停手多久再试
+_CHASE_COOLDOWN = 60.0  # 停手多久再试（404 这种「那片还没生成」用这一档）
+# 被上游**拒绝**（403/417）跟「片还没生成」（404）不是一回事，不能用同一档。
+#
+# 2026-12-06 现场：上游对同一出口短时连拒时，追片还在拿同一张死票往前顶，
+# 连丢三片（约 9 秒）才交还控制权；交还之后 ``_sweep`` 拿到的还是这张票
+# （票龄没过 ``_TICKET_TTL``），刷一次拒一次，窗口就在这一来一回里饿死。
+# 所以拒绝要单独算：连拒两次就交还，并且**把这张票作废**，下一次一定换新的。
+_CHASE_REJECT_MAX = 2   # 被拒连丢两次就交还，不等三片
+_CHASE_RESUME = 12.0    # 因「被拒」交还时的冷却；新票并进来那一刻立即解除
+_REJECT = (401, 403, 410, 417)   # 真的被上游拒；404 不算（片还没生成）
+_SEG_REJECT_MAX = 2     # 玩家侧分片连拒几次就认定这张票死了
+_FORCE_TICKET_GAP = 20.0  # 两次「主动作废票据」之间至少隔这么久
 # 一次调度里最多连追几片。后台节拍是 1 秒、而一片只有 3 秒：只追一片的话
 # 每次都晚半秒，落后会**一片片累积**（实测 149 秒只推进 39 片，理论 50 片）。
 # 这里按「绝对时刻表」排期，落后了就一口气补几片，误差不再累积。
@@ -1335,6 +1346,15 @@ class Relay:
         self._chase_lock = threading.Lock()
         self._chase_miss: dict[str, int] = {}     # slug -> 连续追不到几次
         self._chase_cool: dict[str, float] = {}   # slug -> 追片冷却到期
+        # slug -> 连续几次「分片被上游拒绝」（403/417）。和追片的 miss 分开记：
+        # 这一本账是**播放器侧**的取片，追片停了它也照样在发生。
+        self._seg_reject: dict[str, int] = {}
+        # 因「票被拒」而作废过票据的台。新票一进来（``_absorb``）就解除追片冷却，
+        # 不白等 ``_CHASE_RESUME`` 那十几秒——窗口只有 9 秒，等不起。
+        self._resume_chase: set[str] = set()
+        # slug -> 上次主动作废票据的时刻。被拒是每两片一次的事件，不节流就会
+        # 「两片换一张票」，反而把出口打进更深的限流。
+        self._forced_at: dict[str, float] = {}
         # slug -> 下一片该去要的**绝对**时刻。不用「距上次多久」，是因为那会
         # 把每次的调度误差累加进去：一片 3 秒、每次晚半秒，十片就落后五秒。
         self._chase_due: dict[str, float] = {}
@@ -1793,12 +1813,58 @@ class Relay:
             self._chase_cool.pop(slug, None)
             self._chase_due.pop(slug, None)
             self._chase_renew_at.pop(slug, None)
+            self._seg_reject.pop(slug, None)
+            self._resume_chase.discard(slug)
+            self._forced_at.pop(slug, None)
             self._transient_hits.pop(slug, None)
             self._retry_hits.pop(slug, None)
             self._blackout.pop(slug, None)
             self._refreshing.discard(slug)
             for key in [k for k in self._playlists if k.endswith(f"|{slug}")]:
                 self._playlists.pop(key, None)
+
+    def _force_reticket(self, slug: str) -> None:
+        """把当前这张票彻底作废：下次取地址时一定向接口要一张新的。
+
+        为什么光「交还控制权」不够：``upstream()`` 只要手里的票没过
+        ``_TICKET_TTL``（110 秒）就会继续用它。票被上游连拒之后，剩下那几十秒
+        寿命全是「看起来能取、实际每一枪都 403/417」——``_sweep`` 接手也照样
+        拿着这张死票去刷清单，刷一次拒一次，窗口就在这一来一回里被耗干。
+        2026-12-06 现场，取清单累计失败 19 次、1264 次拿旧清单顶着，就是这条。
+
+        只丢票，不动窗口：窗口里的分片地址是上一张票签的，CDN 上通常还在留
+        存期内，播放器手里那段还能放完——先把画面保住，再去要新票。
+        """
+        with self._lock:
+            self._cache.pop(slug, None)
+            self._entries.pop(slug, None)
+            self._next_try.pop(slug, None)
+            self._retry_hits.pop(slug, None)
+            # 票换了，之前攒的「连续被拒」不该记到下一张票头上
+            self._seg_reject.pop(slug, None)
+            self._forced_at[slug] = time.time()
+            self._resume_chase.add(slug)
+
+    def _note_seg_reject(self, slug: str) -> None:
+        """播放器侧的分片被拒（403/417）：连拒两次就认定这张票死了。
+
+        追片停手不等于不取片——播放器还在按窗口里的地址一片片要。所以这条
+        账必须单独记，否则「追片在冷却」期间票死掉，没人发现，只能等
+        ``_TICKET_TTL`` 到期，窗口 9 秒早就耗干了。
+        """
+        now = time.time()
+        with self._lock:
+            count = self._seg_reject.get(slug, 0) + 1
+            self._seg_reject[slug] = count
+            # 刚换过票就再等等：两次作废挨太近，等于拿换票当重试，只会让上游
+            # 把这张出口记得更死（今天就是这个教训）。
+            recent = now - self._forced_at.get(slug, 0.0) < _FORCE_TICKET_GAP
+        if count < _SEG_REJECT_MAX or recent:
+            return
+        self._force_reticket(slug)
+        with self._lock:
+            self._chase_cool[slug] = now + _CHASE_RESUME
+        self._event(slug, f"分片连续 {count} 次被拒，换一张新票重来", gap=20.0)
 
     def configure(
         self,
@@ -2455,6 +2521,12 @@ class Relay:
             self._chase_due[slug] = now + max(1.0, window.target or 3.0)
             # 票已经刷新过了，续票节流清掉：下一次到 45 秒该排就排。
             self._chase_renew_at.pop(slug, None)
+            # 因「票被拒」作废过票据的台：新票并进来这一刻就解除追片冷却。
+            # 窗口只有 9 秒内容，那十几秒冷却等不起——票已经是新的了，追片
+            # 立刻接管才能把窗口重新养起来。
+            if slug in self._resume_chase:
+                self._resume_chase.discard(slug)
+                self._chase_cool.pop(slug, None)
         if not moved:
             self._note_frozen(slug, window, now)
         else:
@@ -2745,21 +2817,30 @@ class Relay:
             # 追上就自然停——追到 CDN 还没生成的那片会 404，那本身就是边界信号。
             return hung
         self.chase_failed += 1
+        # 「被上游拒」和「这片还没生成」要分开算。前者是票死了，顶下去只是
+        # 多烧两枪；后者是正常边界，连丢三次才值得停手（见 _CHASE_REJECT_MAX）。
+        rejected = status in _REJECT or status == 0
         with self._lock:
             miss = self._chase_miss.get(slug, 0) + 1
             self._chase_miss[slug] = miss
             # 追不到：把时间表推后一点再来，别原地连打。
             self._chase_due[slug] = now + max(1.0, each * 0.9)
-            if miss >= _CHASE_MISS_MAX:
+            if miss >= (_CHASE_REJECT_MAX if rejected else _CHASE_MISS_MAX):
                 self._chase_miss.pop(slug, None)
-                self._chase_cool[slug] = now + _CHASE_COOLDOWN
+                self._chase_cool[slug] = now + (_CHASE_RESUME if rejected else _CHASE_COOLDOWN)
                 give_up = True
             else:
                 give_up = False
         if give_up:
-            # 连追几次都追不到：多半是序号不再是「加一」了（节目切换、编码器
-            # 重启）。停一分钟，这期间老老实实刷清单，别在这儿空转。
-            self._event(slug, "按序号追片连续追不到，改回刷清单", gap=60.0)
+            if rejected:
+                # 交还控制权**不够**：不把这张票作废，_sweep 接手后还是拿它刷，
+                # 刷一次拒一次（2026-12-06 那条「取清单失败 19 次」就是这么来的）。
+                self._force_reticket(slug)
+                self._event(slug, f"追片被拒（{status}），换一张新票重来", gap=20.0)
+            else:
+                # 连追几次都追不到：多半是序号不再是「加一」了（节目切换、编码器
+                # 重启）。停一分钟，这期间老老实实刷清单，别在这儿空转。
+                self._event(slug, "按序号追片连续追不到，改回刷清单", gap=60.0)
         return False
 
     @staticmethod
@@ -2991,9 +3072,16 @@ class Relay:
                 waiter.set()
         if status in _GONE:
             self._mark_failed(slug, f"分片被拒（{status}）")
+            # 404 是「这片在 CDN 上没了」，403/417 才是「票被拒」。只有后者
+            # 值得作废票据重来（见 _note_seg_reject）。
+            if status in _REJECT and _is_ysp_url(url):
+                self._note_seg_reject(slug)
             raise RelayError(f"上游返回 {status}")
         if status != 200:
             raise RelayError(f"上游返回 {status}")
+        with self._lock:
+            # 取到了就是活的：连拒计数清零，别让上一张死票的账拖累这张新票。
+            self._seg_reject.pop(slug, None)
 
         # 子清单也是 m3u8，里面的分片地址同样要换成走本机，否则播放器会
         # 拿着上游地址直连，又回到被 UA 拒绝的老问题

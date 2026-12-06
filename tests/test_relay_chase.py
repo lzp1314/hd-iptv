@@ -317,5 +317,76 @@ class RenewWhileChasing(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class RejectedTicket(unittest.TestCase):
+    """被上游拒（403/417）和「这一片还没生成」（404）不是一回事。
+
+    2026-12-06 现场：央视频对同一出口短时连拒，追片还在拿同一张死票往前顶，
+    连丢三片（约 9 秒）才交还；交还后 ``_sweep`` 拿到的仍是这张票，刷一次拒
+    一次，窗口 9 秒被耗干，播放器停在 0:00。所以：被拒连丢两次就交还，并且
+    必须把这张票作废（``_cache`` 清空），下一次一定换新的。
+    """
+
+    def _seed_ticket(self, relay: Relay, slug: str = "cctv6") -> None:
+        relay._cache[slug] = (time.time(), f"{TOKEN}/1.m3u8", "qqlive")
+
+    def test_two_403s_drop_the_ticket(self) -> None:
+        relay = _relay(statuses={103: 403, 104: 403})
+        _attach(relay, age=3.0)
+        self._seed_ticket(relay)
+
+        _arm(relay)
+        relay._chase_one("cctv6")            # 第一发被拒：还允许再试一次
+        self.assertLess(relay._chase_cool.get("cctv6", 0.0), time.time())
+        self.assertIn("cctv6", relay._cache)
+
+        _arm(relay)
+        relay._chase_one("cctv6")            # 第二发被拒：交还 + 作废票据
+        self.assertGreater(relay._chase_cool.get("cctv6", 0.0), time.time())
+        self.assertNotIn("cctv6", relay._cache, "死票必须丢掉，否则 _sweep 拿它继续刷")
+        self.assertIn("cctv6", relay._resume_chase)
+
+    def test_404_still_waits_for_three(self) -> None:
+        """404 是「这片还没生成」，属于正常边界，不该两发就换票。"""
+        relay = _relay(statuses={103: 404, 104: 404, 105: 404, 106: 404})
+        _attach(relay, age=3.0)
+        self._seed_ticket(relay)
+        _arm(relay)
+        relay._chase_one("cctv6")
+        _arm(relay)
+        relay._chase_one("cctv6")
+        self.assertIn("cctv6", relay._cache)
+        _arm(relay)
+        relay._chase_one("cctv6")
+        # 三次才停手，而且票**不丢**：404 说明序号不再 +1，换张清单重新对齐
+        # 就行，没必要作废一张还能用的票。
+        self.assertGreater(relay._chase_cool.get("cctv6", 0.0), time.time())
+        self.assertIn("cctv6", relay._cache)
+
+    def test_segment_rejects_drop_the_ticket(self) -> None:
+        """播放器侧连拒两次同样要作废票据——追片停下时这条链没人看着。"""
+        relay = _relay()
+        self._seed_ticket(relay)
+        relay._note_seg_reject("cctv6")
+        self.assertIn("cctv6", relay._cache)
+        relay._note_seg_reject("cctv6")
+        self.assertNotIn("cctv6", relay._cache)
+        self.assertGreater(relay._chase_cool.get("cctv6", 0.0), time.time())
+
+    def test_new_ticket_resumes_chase_immediately(self) -> None:
+        """新票一并进来就解除追片冷却，不白等十几秒（窗口只有 9 秒）。"""
+        relay = _relay()
+        _attach(relay, age=3.0)
+        relay._resume_chase.add("cctv6")
+        relay._chase_cool["cctv6"] = time.time() + 12
+        media = (
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n"
+            "#EXT-X-MEDIA-SEQUENCE:103\n"
+            f"#EXTINF:3.0,\n{TOKEN}/seg-103.ts\n"
+        )
+        relay._absorb("cctv6", media, f"{TOKEN}/1.m3u8")
+        self.assertNotIn("cctv6", relay._chase_cool)
+        self.assertNotIn("cctv6", relay._resume_chase)
+
+
 if __name__ == "__main__":
     unittest.main()
