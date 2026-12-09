@@ -301,6 +301,7 @@ async function loadStatus() {
 
     const epgNoteText = epgText(d.epg);
     if ($("subEpgNote")) $("subEpgNote").textContent = epgNoteText;
+    fillRemoteLogoNote(d.settings || {}, d.remote_logos || {});
     fillSettings(d.settings || {});
 
     const logs = (d.logs || []).join("\n");
@@ -317,6 +318,38 @@ async function loadStatus() {
 // 所以这里常驻一份引用：重建后靠它把卡片（连同表单里没提交的内容和已绑事件）放回去。
 let customCardEl = null;
 
+// 飞牛台标预热进度。开关打开后服务端要逐个台验证「这条公网直链真有图」，
+// 4 并发跑完两三百个台大约两分钟。不显示进度的话，用户会以为开关没生效。
+function fillRemoteLogoNote(s, st) {
+  // 详细说明只在勾选后展开，否则这一栏会被六行文字撑得很高
+  if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !s.fly_logo;
+  const note = $("flyLogoNote");
+  if (!note) return;
+  if (!s.fly_logo) {
+    note.hidden = true;
+    return;
+  }
+  const ready = Number(st.ready || 0);
+  const pending = Number(st.pending || 0);
+  const empty = Number(st.empty || 0);
+  note.hidden = false;
+  if (st.busy || pending > 0) {
+    note.className = "hint";
+    note.textContent =
+      `正在为飞牛准备台标：已有 ${ready} 个台可用，还有 ${pending} 个在验证。`
+      + "验证完刷新一次即可全部生效，不用改配置。";
+    return;
+  }
+  if (!ready && !empty) {
+    note.className = "hint";
+    note.textContent = "还没有开始准备：打开开关后会自动开始，也可以直接拉一次订阅触发。";
+    return;
+  }
+  note.className = "hint ok";
+  const short = empty ? `，${empty} 个台（多为地方台）没有公网图，会自动回退本机地址` : "";
+  note.textContent = `台标已就绪：${ready} 个台有公网直链${short}。`;
+}
+
 function fillSettings(s) {
   if (settingsDirty) return;
   if ($("setPlayMode")) $("setPlayMode").value = s.play_mode || "direct";
@@ -328,6 +361,10 @@ function fillSettings(s) {
   if ($("setYspRelay")) $("setYspRelay").checked = s.ysp_relay !== false;
   if ($("setYspPlain")) $("setYspPlain").checked = s.ysp_plain !== false;
   if ($("setPublicUrl")) $("setPublicUrl").value = s.public_url || "";
+  // 台标基地址：留空 = 跟对外地址走。飞牛影视需要填公网 https 域名。
+  if ($("setLogoBase")) $("setLogoBase").value = s.logo_base || "";
+  // 飞牛影视台标开关：开了之后订阅里的 tvg-logo 换成公网直链，局域网也能显示
+  if ($("setFlyLogo")) $("setFlyLogo").checked = s.fly_logo === true;
   if ($("setInterval")) $("setInterval").value = s.interval_hours != null ? s.interval_hours : "";
   if ($("setTtl")) $("setTtl").value = s.playlist_ttl != null ? s.playlist_ttl : "";
   if ($("setCache")) $("setCache").value = s.cache_mb != null ? s.cache_mb : "";
@@ -595,6 +632,9 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote") 
     // 直连时才用得上的 http 降级，默认开
     ysp_plain: $("setYspPlain") ? $("setYspPlain").checked : true,
     public_url: $("setPublicUrl").value.trim(),
+    logo_base: $("setLogoBase") ? $("setLogoBase").value.trim() : "",
+    // 飞牛影视台标：勾了就把 tvg-logo 换成公网直链，默认关
+    fly_logo: $("setFlyLogo") ? $("setFlyLogo").checked : false,
     interval_hours: Number($("setInterval").value || 0),
     playlist_ttl: Number($("setTtl").value || 1),
     cache_mb: Number($("setCache").value || 96),
@@ -1751,6 +1791,12 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnIpModeSave")) $("btnIpModeSave").addEventListener("click", () => saveSettings("btnIpModeSave", "ipModeNote"));
   if ($("btnYspSave")) $("btnYspSave").addEventListener("click", () => saveSettings("btnYspSave", "yspNote"));
   if ($("btnModuleSave")) $("btnModuleSave").addEventListener("click", () => saveSettings("btnModuleSave", "moduleNote"));
+  // 飞牛台标开关：详细说明在勾选时才展开，收起时不占这一栏的高度
+  if ($("setFlyLogo")) {
+    $("setFlyLogo").addEventListener("change", () => {
+      if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !$("setFlyLogo").checked;
+    });
+  }
   if ($("btnCustomAdd")) $("btnCustomAdd").addEventListener("click", submitCustom);
   if ($("btnCustomTest")) $("btnCustomTest").addEventListener("click", testCustom);
   if ($("btnCustomCancel")) $("btnCustomCancel").addEventListener("click", () => resetCustomForm());
@@ -1850,9 +1896,13 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // 用户正在改设置时不要被轮询覆盖
-  ["setPlayMode", "setAutoRegion", "setRegion", "setIsp", "setAutoSwitch", "setYspPlain", "setPublicUrl", "setSecret", "setInterval", "setTtl", "setCache", "setEpgSource", "setMiguEnabled", "setMiguUser", "setMiguToken", "setMiguRate", "setMiguH265", "setMiguEdgeDispatch", "setMiguDispatch", "setMiguRefresh"].forEach((id) => {
+  ["setPlayMode", "setAutoRegion", "setRegion", "setIsp", "setAutoSwitch", "setYspPlain", "setPublicUrl", "setLogoBase", "setFlyLogo", "setSecret", "setInterval", "setTtl", "setCache", "setEpgSource", "setMiguEnabled", "setMiguUser", "setMiguToken", "setMiguRate", "setMiguH265", "setMiguEdgeDispatch", "setMiguDispatch", "setMiguRefresh"].forEach((id) => {
     const el = $(id);
-    if (el) el.addEventListener("input", () => { settingsDirty = true; });
+    if (!el) return;
+    // checkbox 用 change，文本框用 input；两边都只是标脏，不改任何东西
+    el.addEventListener(el.type === "checkbox" ? "change" : "input", () => {
+      settingsDirty = true;
+    });
   });
 
   document.querySelectorAll("[data-copy]").forEach((btn) => {
