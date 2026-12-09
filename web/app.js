@@ -3,6 +3,12 @@ let cache = [];
 let cacheKey = "";
 let settings = {};
 let settingsDirty = false;
+// 飞牛台标开关自己会上保存，保存的往返途中不能被轮询按旧值把勾抹掉。
+// 保存成功后还要再宽限几秒：这一轮轮询可能是在 POST 之前发出去的，带回来的
+// 是旧值，落地比 POST 的响应还晚。
+let flyLogoSaving = false;
+let flyLogoSavedAt = 0;
+const FLY_LOGO_GRACE = 6000;
 
 // 面板上展示的地址，优先级从高到低：
 //   1. 手填的「对外地址」public_url —— 用户明确指定，最权威；
@@ -321,11 +327,14 @@ let customCardEl = null;
 // 飞牛台标预热进度。开关打开后服务端要逐个台验证「这条公网直链真有图」，
 // 4 并发跑完两三百个台大约两分钟。不显示进度的话，用户会以为开关没生效。
 function fillRemoteLogoNote(s, st) {
+  // 以勾选框为准：用户刚勾上、保存还在路上时，服务端返回的还是旧值，
+  // 按旧值折叠会让说明「闪一下就没了」。
+  const on = $("setFlyLogo") ? $("setFlyLogo").checked : s.fly_logo === true;
   // 详细说明只在勾选后展开，否则这一栏会被六行文字撑得很高
-  if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !s.fly_logo;
+  if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !on;
   const note = $("flyLogoNote");
   if (!note) return;
-  if (!s.fly_logo) {
+  if (!on) {
     note.hidden = true;
     return;
   }
@@ -364,7 +373,10 @@ function fillSettings(s) {
   // 台标基地址：留空 = 跟对外地址走。飞牛影视需要填公网 https 域名。
   if ($("setLogoBase")) $("setLogoBase").value = s.logo_base || "";
   // 飞牛影视台标开关：开了之后订阅里的 tvg-logo 换成公网直链，局域网也能显示
-  if ($("setFlyLogo")) $("setFlyLogo").checked = s.fly_logo === true;
+  // 它自己会上保存，往返途中与刚存完的几秒内都别按服务端旧值把勾抹掉。
+  if ($("setFlyLogo") && !flyLogoSaving && Date.now() - flyLogoSavedAt > FLY_LOGO_GRACE) {
+    $("setFlyLogo").checked = s.fly_logo === true;
+  }
   if ($("setInterval")) $("setInterval").value = s.interval_hours != null ? s.interval_hours : "";
   if ($("setTtl")) $("setTtl").value = s.playlist_ttl != null ? s.playlist_ttl : "";
   if ($("setCache")) $("setCache").value = s.cache_mb != null ? s.cache_mb : "";
@@ -1791,10 +1803,48 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnIpModeSave")) $("btnIpModeSave").addEventListener("click", () => saveSettings("btnIpModeSave", "ipModeNote"));
   if ($("btnYspSave")) $("btnYspSave").addEventListener("click", () => saveSettings("btnYspSave", "yspNote"));
   if ($("btnModuleSave")) $("btnModuleSave").addEventListener("click", () => saveSettings("btnModuleSave", "moduleNote"));
-  // 飞牛台标开关：详细说明在勾选时才展开，收起时不占这一栏的高度
+  // 飞牛台标开关：勾上就立刻存，不再要求去点「保存配置」——它是这一栏的独立
+  // 开关，用户不会想到还要跑到上面点保存；只提交这一项，不碰别的表单控件。
   if ($("setFlyLogo")) {
-    $("setFlyLogo").addEventListener("change", () => {
-      if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !$("setFlyLogo").checked;
+    $("setFlyLogo").addEventListener("change", async () => {
+      const box = $("setFlyLogo");
+      const on = box.checked;
+      const note = $("flyLogoNote");
+      const say = (text, cls) => {
+        if (!note) return;
+        note.hidden = false;
+        note.className = cls || "hint";
+        note.textContent = text;
+      };
+      if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !on;
+      box.disabled = true;
+      flyLogoSaving = true;
+      say("正在保存…");
+      try {
+        const r = await fetch("api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ fly_logo: on }),
+        });
+        const d = await r.json();
+        if (d.error) throw new Error(d.error);
+        flyLogoSavedAt = Date.now();
+        if (!on) {
+          note.hidden = true;
+          return;
+        }
+        const st = d.remote_logos || {};
+        say(`已保存。正在后台准备台标：已有 ${Number(st.ready || 0)} 个可用，`
+            + `${Number(st.pending || 0)} 个在验证，验证完刷新一次订阅即可。`);
+      } catch (err) {
+        // 没存上就把勾恢复原样，别让人以为已经开了
+        box.checked = !on;
+        if ($("flyLogoDetail")) $("flyLogoDetail").hidden = !box.checked;
+        say((on ? "没能打开：" : "没能关闭：") + (err && err.message ? err.message : err));
+      } finally {
+        flyLogoSaving = false;
+        box.disabled = false;
+      }
     });
   }
   if ($("btnCustomAdd")) $("btnCustomAdd").addEventListener("click", submitCustom);
@@ -1895,8 +1945,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (e.key === "Escape" && !$("playerMask").hidden) closePlayer();
   });
 
-  // 用户正在改设置时不要被轮询覆盖
-  ["setPlayMode", "setAutoRegion", "setRegion", "setIsp", "setAutoSwitch", "setYspPlain", "setPublicUrl", "setLogoBase", "setFlyLogo", "setSecret", "setInterval", "setTtl", "setCache", "setEpgSource", "setMiguEnabled", "setMiguUser", "setMiguToken", "setMiguRate", "setMiguH265", "setMiguEdgeDispatch", "setMiguDispatch", "setMiguRefresh"].forEach((id) => {
+  // 用户正在改设置时不要被轮询覆盖。
+  // setFlyLogo 不在这个列表里：它勾一下就自己存了（见上面的 change 处理），
+  // 标脏反而会让整页设置停止跟随刷新。
+  ["setPlayMode", "setAutoRegion", "setRegion", "setIsp", "setAutoSwitch", "setYspPlain", "setPublicUrl", "setLogoBase", "setSecret", "setInterval", "setTtl", "setCache", "setEpgSource", "setMiguEnabled", "setMiguUser", "setMiguToken", "setMiguRate", "setMiguH265", "setMiguEdgeDispatch", "setMiguDispatch", "setMiguRefresh"].forEach((id) => {
     const el = $(id);
     if (!el) return;
     // checkbox 用 change，文本框用 input；两边都只是标脏，不改任何东西
