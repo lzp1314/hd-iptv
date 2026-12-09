@@ -14,6 +14,7 @@ from pathlib import Path
 
 from iptvhd import settings as settings_mod
 from iptvhd import writers
+from iptvhd import remote_logo
 from iptvhd.models import Channel, Stream
 from iptvhd.remote_logo import RemoteLogos, variants
 
@@ -101,9 +102,25 @@ class TestCache(unittest.TestCase):
         rl = RemoteLogos(self.file)          # 不能抛
         self.assertEqual(rl.cached("CCTV-1"), "")
 
-    def test_old_string_format_loads(self):
+    def test_old_cache_format_discarded(self):
+        """旧格式/旧版本的缓存一律不认：里面的地址可能已经会 301 跳走，
+        留着就是「验证过但全是灰块」，而且要留七天。"""
         self.file.write_text(json.dumps({"map": {"CCTV-1": "https://x/1.png"}}),
                              encoding="utf-8")
+        self.assertEqual(RemoteLogos(self.file).cached("CCTV-1"), "")
+
+    def test_old_version_discarded(self):
+        self.file.write_text(json.dumps({
+            "v": remote_logo.CACHE_VERSION - 1,
+            "map": {"CCTV-1": ["https://x/1.png", time.time()]},
+        }), encoding="utf-8")
+        self.assertEqual(RemoteLogos(self.file).cached("CCTV-1"), "")
+
+    def test_current_version_loads(self):
+        self.file.write_text(json.dumps({
+            "v": remote_logo.CACHE_VERSION,
+            "map": {"CCTV-1": ["https://x/1.png", time.time()]},
+        }), encoding="utf-8")
         self.assertEqual(RemoteLogos(self.file).cached("CCTV-1"), "https://x/1.png")
 
     def test_stats(self):
@@ -190,61 +207,107 @@ class TestRenderLogo(unittest.TestCase):
         self.assertEqual(a, b)
 
 
-class TestProbeShortCircuit(unittest.TestCase):
-    """三家镜像同属一个仓库：全 404 就不该再打另外两家。
+class TestProbe(unittest.TestCase):
+    """探测的判定标准：只认「直接给 PNG」的地址，跟着跳转不算数。
 
-    不短路的话每个没图的台要打 18 次请求，173 个台预热 170 秒；
-    短路后最多 6 次。这条测试用假 opener 数请求次数。
+    踩过的坑：jsdelivr 的几个国内镜像改成 301 跳到 raw.githubusercontent.com，
+    旧代码跟着跳转，于是验证通过、写进 m3u 的却是会跳走的地址，飞牛拿到 301
+    就放弃，用户看到的是一片灰块。
     """
+
+    class _Resp:
+        def __init__(self, body: bytes, ctype: str):
+            self._body = body
+            self.headers = {"Content-Type": ctype}
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
 
     def setUp(self):
         import urllib.error
-        import urllib.request
 
-        self.urllib = urllib.request
         self.err = urllib.error
-        self.orig = urllib.request.urlopen
         self.calls: list[str] = []
+        self._orig = remote_logo._OPENER
 
     def tearDown(self):
-        self.urllib.urlopen = self.orig
+        remote_logo._OPENER = self._orig
 
-    def _install(self, code: int):
+    def _install(self, behave):
         calls = self.calls
-        err = self.err
 
-        def fake(request, timeout=None):       # noqa: ARG001
-            calls.append(request.full_url)
-            raise err.HTTPError(request.full_url, code, "x", {}, None)
+        class _Opener:
+            def open(self, request, timeout=None):   # noqa: A003, ARG002
+                calls.append(request.full_url)
+                return behave(request.full_url)
 
-        self.urllib.urlopen = fake
+        remote_logo._OPENER = _Opener()
 
     def test_all_404_stops_after_first_mirror(self):
-        from iptvhd.remote_logo import MIRRORS, probe
+        """三家镜像同属一个仓库：全 404 就不该再打另外两家。
 
-        self._install(404)
-        self.assertEqual(probe("不存在的台"), "")
-        # 只在第一家镜像上试过（变体最多 6 种），没有扩散到 3 家 × 6 种
+        不短路的话每个没图的台要打 18 次请求，173 个台预热 170 秒；
+        短路后最多 6 次。
+        """
+        err = self.err
+
+        def behave(url):
+            raise err.HTTPError(url, 404, "nf", {}, None)
+
+        self._install(behave)
+        self.assertEqual(remote_logo.probe("不存在的台"), "")
         hosts = {u.split("/")[2] for u in self.calls}
         self.assertEqual(len(hosts), 1, f"不该换镜像，实际打了 {hosts}")
         self.assertLessEqual(len(self.calls), 6)
 
     def test_network_error_does_try_next_mirror(self):
-        import urllib.error
+        err = self.err
 
-        from iptvhd.remote_logo import MIRRORS, probe
+        def behave(url):
+            raise err.URLError("boom")
 
-        calls = self.calls
-
-        def fake(request, timeout=None):       # noqa: ARG001
-            calls.append(request.full_url)
-            raise urllib.error.URLError("boom")
-
-        self.urllib.urlopen = fake
-        self.assertEqual(probe("某台"), "")
-        hosts = {u.split("/")[2] for u in calls}
+        self._install(behave)
+        self.assertEqual(remote_logo.probe("某台"), "")
+        hosts = {u.split("/")[2] for u in self.calls}
         self.assertGreater(len(hosts), 1, "网络级失败应该换下一家镜像")
-        self.assertEqual(len(hosts), len({m.split("/")[2] for m in MIRRORS}))
+        self.assertEqual(len(hosts), len({m.split("/")[2] for m in remote_logo.MIRRORS}))
+
+    def test_redirect_is_not_accepted(self):
+        """301 不算有图——写进 m3u 的是那条会跳走的地址，客户端大概率跳不过去。"""
+        err = self.err
+
+        def behave(url):
+            raise err.HTTPError(url, 301, "Moved", {}, None)
+
+        self._install(behave)
+        self.assertEqual(remote_logo.probe("CCTV-1"), "")
+
+    def test_falls_back_to_mirror_that_serves_bytes(self):
+        err = self.err
+        good = remote_logo.MIRRORS[0]
+
+        def behave(url):
+            if url == good.format(name="CCTV1"):
+                return self._Resp(remote_logo.PNG_MAGIC + b"0" * 40, "image/png")
+            raise err.HTTPError(url, 301, "Moved", {}, None)
+
+        self._install(behave)
+        self.assertEqual(remote_logo.probe("CCTV-1"), good.format(name="CCTV1"))
+
+    def test_html_page_with_png_magic_rejected(self):
+        """有的镜像先回一张「正在跳转」的 html，光看字节前缀会误判。"""
+
+        def behave(url):
+            return self._Resp(remote_logo.PNG_MAGIC + b"0" * 40, "text/html; charset=utf-8")
+
+        self._install(behave)
+        self.assertEqual(remote_logo.probe("CCTV-1"), "")
 
 
 class TestSetting(unittest.TestCase):

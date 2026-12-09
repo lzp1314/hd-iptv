@@ -51,17 +51,39 @@ from pathlib import Path
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
-# 只用对 UA 完全不敏感的源。catvod 覆盖更全，但 Go 默认 UA 直接 403，
-# 飞牛很可能就是那种 UA，所以不能选它。
+# 只认「直接吐出图片」的地址，301/302 一律当这家不给图。
+#
+# 2026-12 实测：jsdelivr 的几个国内镜像（jsd.onmicrosoft.cn / cdn. / fastly.）
+# 已经不再直接送文件，而是 301 跳到 raw.githubusercontent.com —— 那台在国内
+# 基本连不上。旧版本会跟着跳转，于是「验证通过」，写进 m3u 的却是会跳走的
+# 地址，飞牛拿到 301 就放弃，列表一片灰块。所以这里禁掉自动跳转，并且只认
+# 200 + image/png。
+#
+# 实测现状：gcore 直给；raw.githubusercontent.com 直给但国内不稳；另两个 301。
 MIRRORS = (
-    "https://jsd.onmicrosoft.cn/gh/fanmingming/live@main/tv/{name}.png",
     "https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/{name}.png",
+    "https://raw.githubusercontent.com/fanmingming/live/main/tv/{name}.png",
+    "https://jsd.onmicrosoft.cn/gh/fanmingming/live@main/tv/{name}.png",
     "https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/{name}.png",
 )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """3xx 直接抛 HTTPError，不跟去别的域名。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 # 命中结果留 7 天；没图的留 1 天就重试（图床偶尔补图）。
 TTL_HIT = 7 * 86400
 TTL_MISS = 86400
+
+# 缓存格式版本。换镜像、改判定规则时必须加一：老缓存里的地址可能已经不能
+# 直连（301 跳去外网），留着会让用户「验证过但全是灰块」，而且一留就是七天。
+CACHE_VERSION = 2
 
 # 4 并发是实测出来的上限：12 并发会被图床当爬虫，返回假 404。
 WORKERS = 4
@@ -131,12 +153,16 @@ def probe(name: str, timeout: float = 6.0) -> str:
             # 故意不带 UA：飞牛的 UA 未知，能在「裸请求」下取到才算数
             request = urllib.request.Request(url)
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as resp:
-                    if resp.read(32).startswith(PNG_MAGIC):
+                with _OPENER.open(request, timeout=timeout) as resp:
+                    ctype = resp.headers.get("Content-Type", "")
+                    body = resp.read(32)
+                    # 必须既是 PNG 又确实是图片类型：有的镜像会回一张 html 的
+                    # 「正在跳转」页，光看字节前缀不够。
+                    if body.startswith(PNG_MAGIC) and ctype.startswith("image"):
                         return url
             except urllib.error.HTTPError as exc:
                 if exc.code != 404:
-                    all_404 = False        # 403/429 之类，换镜像可能有用
+                    all_404 = False        # 3xx/403/429，换镜像可能有用
             except (urllib.error.URLError, TimeoutError, OSError, ValueError):
                 all_404 = False            # 网络级失败，换镜像可能有用
         if all_404:
@@ -166,7 +192,12 @@ class RemoteLogos:
             raw = json.loads(self.file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return
-        items = raw.get("map") if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            return
+        # 旧格式/旧版本一律不认：里面的地址可能已经指向会跳走的镜像
+        if raw.get("v") != CACHE_VERSION:
+            return
+        items = raw.get("map")
         if not isinstance(items, dict):
             return
         for name, value in items.items():
@@ -180,7 +211,8 @@ class RemoteLogos:
 
     def _save(self) -> None:
         with self._lock:
-            payload = {"map": {k: [v[0], v[1]] for k, v in self._map.items()}}
+            payload = {"v": CACHE_VERSION,
+                       "map": {k: [v[0], v[1]] for k, v in self._map.items()}}
         try:
             self.file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.file.with_suffix(".tmp")
