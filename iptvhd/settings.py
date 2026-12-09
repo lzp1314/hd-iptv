@@ -299,9 +299,10 @@ def coerce_panel(raw: dict) -> dict:
         elif key == "secret":
             # 只去掉两头的空白和斜杠，字符是否合法由 apply_settings 判定（那边能回 400）
             out[key] = str(value or "").strip().strip("/")
-        elif key in ("public_url", "epg_url", "epg_source"):
+        elif key in ("public_url", "epg_url", "epg_source", "logo_base"):
             text = str(value or "").strip()
-            out[key] = text.rstrip("/") if key == "public_url" else text
+            # 地址类都不留尾斜杠：后面统一按 "根/logo" 拼，留一个就成双斜杠
+            out[key] = text.rstrip("/") if key in ("public_url", "logo_base") else text
         elif key == "play_mode":
             text = str(value or "").strip().lower()
             if text in ("direct", "proxy"):
@@ -315,6 +316,11 @@ def coerce_panel(raw: dict) -> dict:
         elif key == "ysp_plain":
             # 央视频分片直连时降成 http：老旧电视盒子的 TLS 栈握手不了，
             # 而 CDN 的 http / https 返回同一份字节。面板可随时关掉。
+            out[key] = as_bool(value)
+        elif key == "fly_logo":
+            # 飞牛影视的台标开关。它的服务端拉图标、且不接私网地址，
+            # 局域网订阅写本机 /logo 就全是灰块。开了之后把 tvg-logo 换成
+            # 已验证的公网图床直链。默认关：其他播放器用本机图更稳。
             out[key] = as_bool(value)
         elif key == "migu_enabled":
             out[key] = as_bool(value)
@@ -727,6 +733,29 @@ class Settings:
         return as_bool(self.get("ysp", "plain", True))
 
     @property
+    def fly_logo(self) -> bool:
+        """局域网订阅要不要把台标换成公网直链（默认关）。
+
+        只为一件事存在：**飞牛影视**的台标是它自己的服务端去拉的，而且不接
+        私网地址。用 ``http://192.168.x.x:9797/.../playlist.m3u`` 加订阅时，
+        图标全是灰块——地址没错、图也没错，是它不拉私网图。
+
+        打开后 ``tvg-logo`` 换成已经验证过有图的公网图床直链，飞牛就能显示；
+        播放地址不受影响，仍在局域网。代价是台标依赖公网图床，且地方台覆盖
+        只有两成左右（央视、卫视基本齐全）。
+
+        没开飞牛影视的不要开：本机 ``/logo`` 图更全，也不依赖外网。
+        面板 > HDIPTV_FLY_LOGO > [output] fly_logo > 默认关。
+        """
+        panel = self.panel_get("fly_logo")
+        if panel is not None:
+            return as_bool(panel)
+        raw = os.environ.get("HDIPTV_FLY_LOGO")
+        if raw is not None and str(raw).strip():
+            return as_bool(raw)
+        return as_bool(self.get("output", "fly_logo", False))
+
+    @property
     def warm_next(self) -> bool:
         """换台时是否预热「下一个央视频台」（默认开）。
 
@@ -820,7 +849,21 @@ class Settings:
 
     @property
     def logo_base(self) -> str:
-        return self.get("output", "logo_base", "")
+        """台标基地址。留空时由 ``_playlist`` 按请求 Host 现推。
+
+        为什么需要单独配一个：飞牛影视这类客户端**由服务端去拉台标**，而且
+        不接私网地址（SSRF 防护）。所以用局域网 IP 加订阅时，台标地址是
+        ``http://192.168.x.x:9797/logo/...``，它一张都不取，列表全是灰块；
+        换成公网 https 域名就正常。
+
+        填这个就等于「台标走公网域名、播放走局域网」，两边各走各的：
+        台标不过几兆，绕一圈无所谓；播放是 1080P 持续流量，必须留在内网。
+        填服务根地址即可，``/logo`` 和密码段由服务端补。
+        """
+        panel = self.panel_get("logo_base")
+        if panel is not None:
+            return str(panel).strip().rstrip("/")
+        return str(self.get("output", "logo_base", "") or "").strip().rstrip("/")
 
     @property
     def epg_source(self) -> str:

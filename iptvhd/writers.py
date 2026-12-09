@@ -87,8 +87,14 @@ def _atomic_write(path: Path, text: str) -> None:
         raise
 
 
-def _logo(channel: Channel, logo_base: str) -> str:
+def _logo(channel: Channel, logo_base: str, remote: str = "") -> str:
     """台标地址。
+
+    ``remote`` 是「已经验证过有图的公网直链」，非空时优先用它。存在的理由
+    只有一个：飞牛影视由**它自己的服务端**拉台标且不接私网地址，局域网订阅
+    里写本机 ``/logo/`` 就全是灰块。给了 ``remote`` 就把这条直链写出去，
+    播放地址不受影响。空串时行为和以前完全一致。
+
 
     配了 ``logo_base``（服务端渲染订阅时就是本机 ``/logo``）就**一律指向本机**，
     不再把来源的 ``tvg-logo`` 原样写出去。原因有三个，都是实测踩过的：
@@ -107,6 +113,8 @@ def _logo(channel: Channel, logo_base: str) -> str:
     场合没有服务端可以代取，直链是唯一选择。
     """
     base = (logo_base or "").rstrip("/")
+    if remote:
+        return remote
     if base and channel.name:
         return f"{base}/{quote(channel.name)}.png"
     for s in channel.streams:
@@ -126,6 +134,7 @@ def render_m3u(
     lines_per_channel: int = 1,
     failover: bool = True,
     group_override: str = "",
+    logo_remote: dict[str, str] | None = None,
 ) -> tuple[str, int]:
     """生成 m3u 文本，返回 ``(内容, 条数)``。
 
@@ -146,6 +155,9 @@ def render_m3u(
     ``group_override`` 只改 M3U 里 group-title 的显示名，不改 Channel.group——
     线路表按真实 group 建索引，改写会让 /live/c:... 找不到线路。派生视图
     （少儿订阅）用它把散落各模块的少儿台统一显示成一个分组。
+
+    ``logo_remote`` 是「频道名 → 已验证的公网台标直链」，只在飞牛影视开关
+    打开时传。命中的台写公网直链，没命中的照旧写 ``logo_base``。
     """
     lines = []
     head = "#EXTM3U"
@@ -159,7 +171,7 @@ def render_m3u(
     for ch in channels:
         if not ch.streams:
             continue
-        logo = _logo(ch, logo_base)
+        logo = _logo(ch, logo_base, (logo_remote or {}).get(ch.name, ""))
         key = failover_key(ch, lines_per_channel) if failover else ""
         picked = ch.streams[: max(1, lines_per_channel)]
         # 走转发时，同一个台的多个源会塌缩成同一个地址；重复条目会让

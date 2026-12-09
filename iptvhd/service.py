@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,7 @@ from .relay import (
     pad_body, padded_playlist, static_ua,
 )
 from .region import detect
+from .remote_logo import RemoteLogos
 from .settings import Settings, clean_secret, coerce_panel, display_module, write_panel
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -32,6 +34,147 @@ M3U_TYPE = "audio/x-mpegurl; charset=utf-8"
 # 之后经反代进来的请求生成播放地址时用它，免得订阅列表里全是 192.168.x.x。
 _SEEN_PUBLIC: dict[str, object] = {"base": "", "at": 0.0}
 _SEEN_TTL = 7 * 86400.0
+
+_LOOPBACK_NAMES = ("localhost", "0.0.0.0", "::1")
+
+# 本机局域网 IP 缓存。取不到时也缓存一小会儿，免得每个请求都卡在超时上。
+_LAN_IP: dict[str, object] = {"ip": "", "at": 0.0}
+_LAN_IP_TTL_OK = 300.0
+_LAN_IP_TTL_FAIL = 60.0
+
+# 客户端真用过的非回环地址（浏览器打开面板、播放器拉订阅都算）。
+# 容器里探测到的地址常常是 docker 内网，客户端到不了；这时只能靠这条线索。
+_SEEN_LAN: dict[str, object] = {"base": "", "at": 0.0}
+_SEEN_LAN_TTL = 7 * 86400.0
+
+
+def _loopback_url(url: str) -> bool:
+    """这个地址是不是只有本机能用（127.x / localhost / ::1）。"""
+    try:
+        host = (urlsplit(url).hostname or "").strip().lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return host in _LOOPBACK_NAMES or host.startswith("127.")
+
+
+def _container_ip(ip: str) -> bool:
+    """像不像 docker 内网地址（172.16/12）。
+
+    默认 bridge 网络下，容器里探测到的「本机地址」是 ``172.17.0.x`` 这种，
+    换个设备根本连不上。dockerd 默认就用 172.17/16，compose 自建网络也落在
+    172.18~172.31，所以这一段整体不当局域网地址用。
+    """
+    if not ip.startswith("172."):
+        return False
+    try:
+        return 16 <= int(ip.split(".")[1]) <= 31
+    except (IndexError, ValueError):
+        return False
+
+
+def _lan_ip() -> str:
+    """本机在局域网里的 IP；取不到就返回空串。
+
+    手法是往外部地址建一个 UDP ``connect``——内核只做路由选路，不发包，
+    也不查 DNS，所以断网时同样秒回。拿到的是默认出口那块网卡的地址：
+    host 网络下正好是 NAS 的局域网 IP，bridge 网络下则是容器地址，
+    后者对客户端没用，直接丢掉。
+    """
+    now = time.time()
+    cached = str(_LAN_IP.get("ip") or "")
+    if cached and now - float(_LAN_IP.get("at") or 0.0) <= _LAN_IP_TTL_OK:
+        return cached
+    if not cached and now - float(_LAN_IP.get("at") or 0.0) <= _LAN_IP_TTL_FAIL:
+        return ""
+
+    ip = ""
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(0.2)
+        sock.connect(("223.5.5.5", 80))
+        ip = str(sock.getsockname()[0] or "")
+    except OSError:
+        ip = ""
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if not ip or ip.startswith("127.") or _container_ip(ip):
+        # 兜底：从主机名解析。容器里通常拿到的还是容器地址，所以只当备胎。
+        ip = ""
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                cand = str(info[4][0] or "")
+                if cand and not cand.startswith("127.") and not _container_ip(cand):
+                    ip = cand
+                    break
+        except OSError:
+            ip = ""
+
+    _LAN_IP["ip"] = ip
+    _LAN_IP["at"] = now
+    return ip
+
+
+def _seen_lan(want_port: int | None) -> str:
+    """客户端以前真用过的局域网地址（端口一致才算数）。
+
+    只认私网 IP：``192.168.*`` / ``10.*``。端口必须和当前订阅地址一致，
+    否则套反代（https:16666）和内网（http:9797）会互相串。docker 网段
+    （172.16/12）同样排除——那是容器地址，客户端到不了。
+    """
+    base = str(_SEEN_LAN.get("base") or "")
+    if not base or time.time() - float(_SEEN_LAN.get("at") or 0.0) > _SEEN_LAN_TTL:
+        return ""
+    try:
+        parts = urlsplit(base)
+        port = parts.port
+    except ValueError:
+        return ""
+    if port != want_port:
+        return ""
+    host = (parts.hostname or "").strip().lower()
+    if not host or host.startswith("127.") or host in _LOOPBACK_NAMES:
+        return ""
+    if _container_ip(host):
+        return ""
+    if not (host.startswith("192.168.") or host.startswith("10.")):
+        return ""
+    return host
+
+
+def _swap_host(url: str, ip: str) -> str:
+    """把地址的主机换成 ``ip``，协议、端口、路径一起保留。"""
+    parts = urlsplit(url)
+    netloc = f"{ip}:{parts.port}" if parts.port else ip
+    return parts._replace(netloc=netloc).geturl()
+
+
+def _lan_fallback(url: str) -> str:
+    """回环地址换成本机局域网 IP；换不了（或本来就不是回环）就原样返回。
+
+    订阅是「服务端发给客户端」的清单，里面写 ``127.0.0.1`` 只对服务端自己
+    有效。用本机地址加订阅时（飞牛影视就在 NAS 上这么加），播放地址走回环
+    没问题，但**台标是客户端浏览器/播放器去加载的**，它会把 127.0.0.1 理解
+    成「它自己」，于是台标全空。所以台标根地址必须换成局域网 IP。
+    """
+    if not url or not _loopback_url(url):
+        return url
+    parts = urlsplit(url)
+    ip = _lan_ip() or _seen_lan(parts.port)
+    if not ip:
+        return url
+    try:
+        return _swap_host(url, ip)
+    except ValueError:
+        return url
+
+
 
 
 def _looks_local(host: str) -> bool:
@@ -94,6 +237,13 @@ def _public_base(headers, public_url: str = "") -> str:
         proto = "https" if headers.get("X-Forwarded-Ssl") == "on" else "http"
     here = f"{proto}://{host}"
 
+    # 记一笔客户端实际用过、而且它自己肯定能访问到的地址。容器里探测不到
+    # NAS 的局域网 IP，这条记录是「订阅用 127.0.0.1 加、台标要换成什么」的
+    # 唯一可靠线索。
+    if not _loopback_url(here):
+        _SEEN_LAN["base"] = here
+        _SEEN_LAN["at"] = time.time()
+
     if not _looks_local(host):
         _SEEN_PUBLIC["base"] = here
         _SEEN_PUBLIC["at"] = time.time()
@@ -103,7 +253,6 @@ def _public_base(headers, public_url: str = "") -> str:
     if via_proxy:
         return _seen_public() or here
     return here
-
 
 def secret_prefix(secret: str) -> str:
     """密码段的 URL 形式：``/abc``；没设密码就是空串。"""
@@ -124,6 +273,30 @@ def with_secret(base: str, secret: str) -> str:
         if base.endswith(tail):
             return base
     return base + secret_prefix(secret)
+
+
+def _logo_root(configured: str, secret: str, base: str) -> str:
+    """订阅里台标图应该指向哪里。
+
+    三种情况，优先级从高到低：
+
+    1. 面板/配置里填了「台标地址」→ 用它。用户填服务根地址
+       （``https://tv.example.com``）或者整条 ``.../logo`` 都认，
+       密码段在这里统一补齐，绝不重复加。
+    2. 没填 → 跟对外地址走 ``{base}/logo``，局域网订阅就是局域网地址。
+    3. 连 base 都没有（离线生成静态 m3u）→ 空串，调用方退回来源自带地址。
+
+    为什么要能单独指定：飞牛影视这类客户端由**它自己的服务端**去拉台标，
+    并且不接私网地址（SSRF 防护）。所以 ``http://192.168.x.x:9797/logo/...``
+    一张都不取，列表全是灰块；换成公网 https 域名立刻正常。但播放不能跟着
+    走公网（1080P 持续流量，绕反代成本高），于是台标和播放分开配置。
+    """
+    configured = (configured or "").strip().rstrip("/")
+    if configured:
+        root = configured[: -len("/logo")] if configured.endswith("/logo") else configured
+        return with_secret(root, secret) + "/logo"
+    base = (base or "").rstrip("/")
+    return f"{base}/logo" if base else ""
 
 
 def _channels_from_result(result: dict) -> list[Channel]:
@@ -541,6 +714,9 @@ class State:
         )
         self.epg = Epg(settings.data_dir, settings.epg_source, settings.epg_ttl_hours)
         self.logos = Logos(settings.data_dir / "logos")
+        # 飞牛影视专用：把台标换成已验证的公网直链（面板开关，默认关）。
+        # 结果落盘，重启不用重跑；没验证过的台回退本机 /logo，不会写坏地址。
+        self.remote_logos = RemoteLogos(settings.data_dir / "logo_remote.json")
         # 这条宽带是哪里的：只用于面板展示和你自己判断该开哪些源，
         # 采集流程一概不看它 —— 识别失败也不会少一个台。
         self.region: dict = {}
@@ -711,6 +887,11 @@ class State:
             "isp": s.isp_hint,
             "auto_switch": s.auto_switch,
             "public_url": s.public_url,
+            # 台标基地址：留空 = 跟对外地址走（局域网订阅就是局域网地址）。
+            # 飞牛影视不认私网图，需要填成公网 https 域名。
+            "logo_base": s.logo_base,
+            # 飞牛影视台标开关：开了就把 tvg-logo 换成已验证的公网直链。
+            "fly_logo": s.fly_logo,
             # 只读：面板据此在每个地址后面带上密码段，前端不允许写回
             "secret": s.secret,
             "epg_url": s.epg_url,
@@ -822,6 +1003,27 @@ class State:
         result = load_result(self.settings) or {}
         names = [str(c.get("name") or "") for c in result.get("channels", []) or []]
         return [n for n in names if n]
+
+    def warm_remote_logos(self, names: list[str] | None = None) -> None:
+        """把所有台的公网台标验证排进后台（飞牛影视开关打开时调）。
+
+        只在开关打开时才有意义：关着的时候订阅写本机 ``/logo``，没人用这些
+        直链。已验证过且在有效期内的台会被跳过，所以重复调用没有代价。
+        """
+        try:
+            todo = names if names is not None else self._channel_names()
+            if not todo:
+                return
+            before = self.remote_logos.stats().get("ready", 0)
+            self.remote_logos.warm(todo)
+            stats = self.remote_logos.stats()
+            if stats.get("busy"):
+                self.log(
+                    f"[飞牛台标] 开始验证 {len(todo)} 个台的公网图（已有 {before} 个可用）；"
+                    "验证完刷新订阅即可生效"
+                )
+        except Exception as exc:  # noqa: BLE001 - 面板操作不该抛到线程外
+            self.log(f"! 飞牛台标准备失败：{type(exc).__name__}")
 
     def _warm_epg(self, names: list[str]) -> None:
         if not names:
@@ -1156,8 +1358,33 @@ def make_handler(state: State):
                 )
 
             base = self._base()
-            logo_base = settings.logo_base or (f"{base}/logo" if base else "")
-            epg_url = settings.epg_url or (f"{base}/epg.xml" if base else "")
+            # 台标和节目单都是**客户端**去拉的，不能写回环地址：用 127.0.0.1
+            # 加订阅时播放地址没事（同一台机器），但这两个到了别的设备上就
+            # 指向它自己，结果是「频道全有、图标全空、节目单全无」。
+            # 这里统一换成本机局域网 IP。
+            #
+            # 另有「台标基地址」一项可手填（面板「运行设置」）：飞牛影视这类
+            # 客户端由它自己的服务端拉台标，并且不接私网地址，局域网订阅的
+            # 图标就全是灰块。填一个公网 https 域名进去，台标走公网、播放仍
+            # 走内网，两边互不影响。填服务根地址即可，``/logo`` 和密码段
+            # 都在这里补齐；用户要是直接贴了整条 ``.../logo`` 也认。
+            logo_base = _logo_root(settings.logo_base, settings.secret, base)
+            logo_base = _lan_fallback(logo_base)
+
+            # 飞牛影视开关：把能确认有图的台改成公网直链。**没验证过的台
+            # 一律不写**——写一条 404 不如让它回退本机（至少 VLC/Kodi 能看到）。
+            # url_for 只查缓存、不现查，避免一条 m3u 等几十个超时。
+            logo_remote: dict[str, str] = {}
+            if settings.fly_logo:
+                for ch in channels:
+                    url = state.remote_logos.url_for(ch.name)
+                    if url:
+                        logo_remote[ch.name] = url
+
+            epg_url = (settings.epg_url or "").rstrip("/")
+            if not epg_url:
+                epg_url = f"{base}/epg.xml" if base else ""
+            epg_url = _lan_fallback(epg_url)
             text, _ = writers.render_m3u(
                 channels,
                 epg_url=epg_url,
@@ -1167,6 +1394,7 @@ def make_handler(state: State):
                 lines_per_channel=settings.lines_per_channel,
                 failover=settings.failover,
                 group_override=display_group,
+                logo_remote=logo_remote,
             )
             self._send(
                 200,
@@ -1368,6 +1596,8 @@ def make_handler(state: State):
                         "region": state.region or {},
                         "epg": state.epg.stats(),
                         "logos": state.logos.stats(),
+                        # 飞牛台标预热进度：面板据此显示「准备中 x/y」
+                        "remote_logos": state.remote_logos.stats(),
                         # 上游被限流时面板要能说清楚，而不是只让用户看到画面卡住
                         "relay": {
                             "mode": relay_stats.get("mode", "direct"),
@@ -1546,7 +1776,13 @@ def make_handler(state: State):
                     for k, v in updated.items()
                 }
                 state.log(f"[设置] 已更新 {', '.join(f'{k}={v}' for k, v in shown.items())}")
-                self._json({"ok": True, "settings": updated})
+                # 飞牛台标开关打开时立刻开始验证公网直链，别等下一次拉订阅——
+                # 否则用户勾完开关看到的订阅还是全部回退本机地址，会以为没生效。
+                # 已验证过的台会被跳过，重复触发没有代价。
+                if settings.fly_logo:
+                    state.warm_remote_logos()
+                self._json({"ok": True, "settings": updated,
+                            "remote_logos": state.remote_logos.stats()})
             elif path == "/api/custom_sources":
                 values = self._body()
                 if values is None:

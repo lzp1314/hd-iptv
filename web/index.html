@@ -109,6 +109,10 @@
       <label>对外地址
         <input id="setPublicUrl" type="text" placeholder="留空 = 用你打开面板的这个地址">
       </label>
+      <label>台标地址（可选）
+        <input id="setLogoBase" type="text" placeholder="留空 = 跟对外地址走，例如 https://tv.example.com">
+        <span class="hint">飞牛影视由服务端拉台标，且不接内网地址，用局域网 IP 加订阅时图标全是灰块；填公网 https 域名即可只让台标走公网、播放仍走局域网。密码段自动补</span>
+      </label>
       <label>访问密码（留空 = 不设密码）
         <input id="setSecret" type="text" autocomplete="off" spellcheck="false"
                placeholder="例如 tv7Kd2x，只能用字母数字和 - _ .">
@@ -241,6 +245,22 @@
           <button class="btn" data-copy="subUrlJson">复制</button>
         </div>
         <p class="hint" id="subEpgNote">节目单：等待首轮更新</p>
+
+        <label class="fly-logo-row" title="飞牛影视由它自己的服务端拉台标，且不接内网地址">
+          <input id="setFlyLogo" type="checkbox">
+          <span class="fly-logo-text">
+            <b>飞牛影视台标</b>
+            <span class="hint">用飞牛影视 + 局域网 IP 加订阅、列表全是灰块时才打开</span>
+            <span class="hint fly-logo-detail" id="flyLogoDetail" hidden>
+              飞牛的服务端拉台标、不接内网地址，不开的话图标全灰。开了之后台标
+              改走公网图床，<b>上面那条 M3U 地址直接复制去飞牛影视即可</b>，
+              播放仍走局域网。央视、卫视基本都有图，个别地方台没有。其它播放器
+              （VLC / Kodi / 电视盒子）不要开——用本机图更全。
+              「运行设置 → 台标地址」填了公网域名的，也不用开这个，那个更全。
+            </span>
+            <span class="hint" id="flyLogoNote" hidden></span>
+          </span>
+        </label>
       </aside>
     </div>
 

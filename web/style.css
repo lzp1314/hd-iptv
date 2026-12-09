@@ -359,6 +359,21 @@ code {
 }
 .subscribe-aside .url-row .btn { flex: none; order: 3; }
 
+/* 飞牛影视台标开关：放在订阅地址下方，它是「订阅怎么被别的设备读」的事，
+   所以归在这一栏。默认折叠说明，勾选后才展开，避免把窄栏撑得满屏文字。 */
+.fly-logo-row {
+  display: flex; align-items: flex-start; gap: 8px;
+  margin-top: 14px; padding-top: 12px;
+  border-top: 1px dashed var(--line);
+  cursor: pointer;
+}
+.fly-logo-row > input[type="checkbox"] {
+  width: 15px; height: 15px; margin-top: 2px; flex: none; cursor: pointer;
+}
+.fly-logo-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fly-logo-text > b { font-size: 13px; font-weight: 600; color: var(--ink); }
+.fly-logo-text .hint { font-size: 11px; line-height: 1.55; }
+
 /* 内置模块：置顶的四个大类，点名字展开说明，咪咕额外展开账号配置 */
 .builtin-modules {
   display: grid;
