@@ -548,6 +548,39 @@ def _row_module_visible(row: dict, disabled: set[str]) -> bool:
     return display_module(str(row.get("group") or "")) not in disabled
 
 
+def _visible_stats(result: dict, settings: Settings) -> dict:
+    """按当前启用模块 / 隐藏 / 少儿轮播过滤后，实际会对外的频道、流数与画质。
+
+    顶部四张卡以前直接读上一轮报告的 channels_matched / published，关掉一个
+    模块后数字要等下一轮重新生成才变，和「我的频道」、实际拉到的订阅对不上。
+    这里按与 /api/channels、订阅相同的过滤链现算，改完开关马上一致。
+    """
+    hidden = set(settings.hidden)
+    disabled = _module_disabled_names(settings)
+    channels = 0
+    streams_count = 0
+    grades: dict[str, int] = {}
+    for row in result.get("channels", []) or []:
+        if str(row.get("name") or "") in hidden:
+            continue
+        if not _row_module_visible(row, disabled):
+            continue
+        if not _row_kids_visible(row, settings):
+            continue
+        streams = [
+            s for s in (row.get("streams") or [])
+            if s.get("url") or s.get("slug")
+        ]
+        if not streams:
+            continue
+        channels += 1
+        for stream in streams:
+            streams_count += 1
+            grade = str(stream.get("grade") or "") or "未知"
+            grades[grade] = grades.get(grade, 0) + 1
+    return {"channels": channels, "streams": streams_count, "grades": grades}
+
+
 def _row_kids_visible(row: dict, settings: Settings) -> bool:
     """「我的频道」行级少儿动画过滤，与订阅的 _kids_visible 同规则。"""
     if settings.kids_cartoons:
@@ -1607,6 +1640,8 @@ def make_handler(state: State):
                         "last_duration": state.last_duration,
                         "generated_at": result.get("generated_at", ""),
                         "report": result.get("report", {}),
+                        # 按当前启用的源 / 隐藏 / 少儿轮播现算的可见统计（顶部卡片用）
+                        "stats": _visible_stats(result, settings),
                         "logs": state.logs[-40:],
                         "settings": state.current_settings(result),
                         "base": self._base(),

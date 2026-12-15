@@ -211,10 +211,13 @@ function fillOverview(d) {
   const iv = Number(s.interval_hours);
   put("ovInterval", !iv ? "关闭（只手动更新）" : iv + " 小时");
 
+  const st = d.stats || {};
   const hiddenCount = (s.hidden || []).length;
-  const total = rep.channels_matched;
-  const shown = total == null ? null : Math.max(total - hiddenCount, 0);
-  put("ovCounts", `${shown == null ? "-" : shown} / ${rep.published == null ? "-" : rep.published}`
+  const shown = st.channels != null
+    ? st.channels
+    : (rep.channels_matched != null ? Math.max(rep.channels_matched - hiddenCount, 0) : null);
+  const streamCount = st.streams != null ? st.streams : rep.published;
+  put("ovCounts", `${shown == null ? "-" : shown} / ${streamCount == null ? "-" : streamCount}`
     + (hiddenCount ? `（另有 ${hiddenCount} 个已隐藏）` : ""));
 
   put("ovTime", d.generated_at ? shortTime(d.generated_at) : "-");
@@ -245,13 +248,24 @@ async function loadStatus() {
     $("btnUpdate").textContent = d.running ? "更新中…" : "立即更新源";
 
     const hidden = settings.hidden || [];
-    const total = rep.channels_matched != null ? rep.channels_matched : null;
+    // 顶部统计优先用服务端按当前启用模块 / 隐藏现算的 stats，关掉一个源马上
+    // 跟着变，不用等下一轮生成；旧版服务没这个字段时退回上一轮报告。
+    const st = d.stats || {};
     if ($("statChannels")) {
-      $("statChannels").textContent =
-        total == null ? "-" : (hidden.length ? `${total - hidden.length}` : `${total}`);
-      $("statChannels").title = hidden.length ? `${total} 个频道，其中 ${hidden.length} 个已隐藏` : "";
+      const total = st.channels != null
+        ? st.channels
+        : (rep.channels_matched != null ? Math.max(rep.channels_matched - hidden.length, 0) : null);
+      $("statChannels").textContent = total == null ? "-" : `${total}`;
+      $("statChannels").title = st.channels != null
+        ? `按当前启用的源实时统计${hidden.length ? `，已隐藏 ${hidden.length} 个` : ""}`
+        : (hidden.length ? `${rep.channels_matched} 个频道，其中 ${hidden.length} 个已隐藏` : "");
     }
-    $("statStreams").textContent = rep.published != null ? rep.published : "-";
+    $("statStreams").textContent = st.streams != null
+      ? st.streams
+      : (rep.published != null ? rep.published : "-");
+    if (st.grades && $("statGrades")) {
+      $("statGrades").textContent = gradeText(st.grades) || "-";
+    }
     // 卡片窄，完整的 ISO 时间会把格子撑破（手机上直接横向溢出），只留到分钟
     $("statTime").textContent = shortTime(d.generated_at);
     $("statTime").title = d.generated_at || "";
@@ -1159,23 +1173,31 @@ function renderChannels(channels) {
       <div class="chan-grid">${picked.map(chanCard).join("")}</div>
     </div>`;
 
+  let liveChannels = 0;
   const counts = {};
   for (const ch of all) {
     if (ch.hidden) continue;
+    liveChannels += 1;
     for (const s of ch.streams || []) {
       const key = s.grade || "未知";
       counts[key] = (counts[key] || 0) + 1;
     }
   }
-  $("statGrades").textContent = Object.entries(counts)
-    .sort((a, b) => b[1] - a[1])
-    .map(([grade, n]) => `${grade}×${n}`)
-    .join("  ") || "-";
-  // 顶部的「直播流」跟着隐藏一起减，否则隐藏完数字不动，看着像没生效
+  // 顶部四张卡和「我的频道」用同一套口径：当前启用的源、排除隐藏台
+  if ($("statChannels")) $("statChannels").textContent = `${liveChannels}`;
+  $("statGrades").textContent = gradeText(counts) || "-";
+  // 顶部的「直播流」跟着隐藏 / 关模块一起减，否则数字不动，看着像没生效
   if ($("statStreams")) {
     const streams = all.filter((c) => !c.hidden).reduce((n, c) => n + (c.streams || []).length, 0);
     $("statStreams").textContent = `${streams}`;
   }
+}
+
+function gradeText(counts) {
+  return Object.entries(counts || {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([grade, n]) => `${grade}×${n}`)
+    .join("  ");
 }
 
 async function loadChannels() {
