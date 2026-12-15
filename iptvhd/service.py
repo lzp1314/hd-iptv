@@ -1613,6 +1613,12 @@ def make_handler(state: State):
                             "up_per_min": relay_stats.get("up_per_min", 0),
                             "errors": list(relay_stats["errors"].values())[:3],
                             "dns_errors": list(relay_stats.get("dns_errors", {}).values())[:3],
+                            # 最近一次失败的时间/原因：面板据此判断是「正在失败」
+                            # 还是「历史累计、已经恢复」，不再把累计数当现状。
+                            "last_failure_ago": relay_stats.get("last_failure_ago"),
+                            "last_failure": relay_stats.get("last_failure", ""),
+                            "last_dns_failure_ago": relay_stats.get("last_dns_failure_ago"),
+                            "last_dns_failure": relay_stats.get("last_dns_failure", ""),
                             "segments": relay_stats["segments"],
                         },
                         "endpoints": {

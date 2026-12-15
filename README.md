@@ -2,7 +2,7 @@
 
 **自部署的 IPTV 播放列表管理工具：整理、测速、聚合与分发节目清单，供个人与家庭内网使用。零第三方依赖，一条命令跑在 NAS 上。**
 
-[![Version](https://img.shields.io/badge/version-0.11.3-blue.svg)](https://github.com/lzp1314/hd-iptv)
+[![Version](https://img.shields.io/badge/version-0.11.19-blue.svg)](https://github.com/lzp1314/hd-iptv)
 [![CI](https://github.com/lzp1314/hd-iptv/actions/workflows/ci.yml/badge.svg)](https://github.com/lzp1314/hd-iptv/actions/workflows/ci.yml)
 [![Docker](https://img.shields.io/badge/image-ghcr.io-blue?logo=docker)](https://github.com/lzp1314/hd-iptv/pkgs/container/hd-iptv)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -18,6 +18,8 @@
 | **其他所有网络**（省外、电信 / 联通 / 广电、机房、海外） | `docker-compose.yml` |
 
 两份都是预构建镜像版，不依赖源码、不需要 `Dockerfile`，只有这段文本也能跑，可以直接贴进飞牛 / 群晖的 Docker 面板。
+
+两份都默认使用 `host` 网络（`network_mode: host`）：IPv4 和 IPv6 都直接走 NAS 的网络栈，不用 `ports` 映射；端口被占用就改 `.env` 里的 `HDIPTV_PORT`（默认 `9797`）。详见第四节「网络与端口」。
 
 选错了不会坏，只是会有部分频道出不来；改回来就是换一个文件。拿不准先用通用版，启动后看面板顶部那行「本机宽带」——显示湖北移动，再换成湖北版。
 
@@ -58,8 +60,8 @@ services:
     container_name: ${CONTAINER_NAME:-hd-iptv}
     restart: unless-stopped
 
-    ports:
-      - "${HOST_PORT:-9797}:9797"
+    # host 网络：容器直接用 NAS 的网络栈，IPv4 和 IPv6 都通；不要写 ports/dns（都不生效）
+    network_mode: host
 
     volumes:
       - ${CONFIG_DIR:-./config}:/app/config
@@ -67,6 +69,8 @@ services:
 
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 监听端口（host 模式下就是 NAS 的端口）。冲突了在 .env 里改 HDIPTV_PORT
+      HDIPTV_PORT: "${HDIPTV_PORT:-9797}"
       # 两份文件唯一的差别就是这一行，原样保留
       HDIPTV_SKIP_SOURCES: "${HDIPTV_SKIP_SOURCES-运营商官方源}"
       HDIPTV_INTERVAL_HOURS: ${HDIPTV_INTERVAL_HOURS:-24}
@@ -87,7 +91,7 @@ services:
       HDIPTV_AUTO_REGION: "${HDIPTV_AUTO_REGION:-1}"
 
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9797/health', timeout=3).status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import os,urllib.request,sys; p=os.environ.get('HDIPTV_PORT','9797'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % p, timeout=3).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -109,8 +113,8 @@ services:
     container_name: ${CONTAINER_NAME:-hd-iptv}
     restart: unless-stopped
 
-    ports:
-      - "${HOST_PORT:-9797}:9797"
+    # host 网络：容器直接用 NAS 的网络栈，IPv4 和 IPv6 都通；不要写 ports/dns（都不生效）
+    network_mode: host
 
     volumes:
       - ${CONFIG_DIR:-./config}:/app/config
@@ -118,6 +122,8 @@ services:
 
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 监听端口（host 模式下就是 NAS 的端口）。冲突了在 .env 里改 HDIPTV_PORT
+      HDIPTV_PORT: "${HDIPTV_PORT:-9797}"
       # 两份文件唯一的差别就是这一行，原样保留
       HDIPTV_SKIP_SOURCES: "聚合源-公开转播,聚合源-精简线路"
       HDIPTV_INTERVAL_HOURS: ${HDIPTV_INTERVAL_HOURS:-24}
@@ -138,7 +144,7 @@ services:
       HDIPTV_AUTO_REGION: "${HDIPTV_AUTO_REGION:-1}"
 
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9797/health', timeout=3).status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import os,urllib.request,sys; p=os.environ.get('HDIPTV_PORT','9797'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % p, timeout=3).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 20s
@@ -200,7 +206,7 @@ docker compose logs -f
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `HOST_PORT` | `9797` | 宿主机端口，容器内始终是 9797 |
+| `HDIPTV_PORT` | `9797` | 监听端口。`host` 网络下就是 NAS 上的端口，冲突了在 `.env` 里改（健康检查自动跟随） |
 | `CONFIG_DIR` | `./config` | 配置目录，建议改成绝对路径 |
 | `OUTPUT_DIR` | `./output` | 结果目录，建议改成绝对路径 |
 | `HDIPTV_SECRET` | 空 | 访问密码（URL 路径段），见下 |
@@ -239,19 +245,39 @@ environment:
 
 忘了密码：删掉 `config/panel.json` 里的 `"secret"` 那一行，重启容器。
 
-## 四、湖北省内移动宽带
+## 四、网络与端口
 
-用 `docker-compose.hubei.yml`。除此之外建议把网络改成 host 模式：默认的桥接网络在部分 NAS 上拿不到 IPv6 路由，会导致一部分频道出不来。
+所有部署文件默认使用 `host` 网络（`network_mode: host`）：容器直接使用 NAS 的网络栈，**IPv4 和 IPv6 都通**——默认桥接网络在这类 NAS 上拿不到 IPv6 路由，会导致运营商官方源等依赖 IPv6 的频道出不来。同时反代拿到的 Host 头、真实来源 IP 更准，也能拿到真实局域网 IP。
 
-```yaml
-services:
-  hd-iptv:
-    network_mode: host
+`host` 模式下有两项设置**不生效**，不要写：
+
+- **`ports:` 不生效**：容器监听哪个端口，NAS 上就是这个端口。不要再写端口映射。
+- **`dns:` 不生效**：容器直接用 NAS 宿主机的 `/etc/resolv.conf`。要换 DNS 就在 NAS 宿主机（或路由器）的网络设置里改，写进 compose 的 `dns:` 会被静默忽略。
+
+### 改端口
+
+默认监听 `9797`。被别的服务占用时，在 `.env` 里改 `HDIPTV_PORT`（或在 compose 的 `environment` 里改同一个变量）：
+
+```dotenv
+HDIPTV_PORT=9798
 ```
 
-改的时候删掉原来的 `ports` 段，两者不能并存。host 模式下 `127.0.0.1:9797` 仍然可用，健康检查不用改。
+改完 `docker compose up -d` 重建容器生效，健康检查会自动跟随新端口。浏览器访问地址和反向代理的目标端口也要跟着改，例如 `http://NAS地址:9798/`。
 
-其他省份和网络类型不需要开 host。
+**从旧版升级**：旧 compose 里如果还有 `ports:` 段或 `HOST_PORT`，按第二节对应那一份的最新 YAML 整段替换（`host` 和 `ports` 不能并存）。
+
+### 确实要用桥接网络
+
+极少数环境（如未开启 host 网络的 Docker Desktop）需要桥接时，删掉 `network_mode: host`，改用端口映射（容器内监听的仍是 `HDIPTV_PORT`）：
+
+```yaml
+    ports:
+      - "${HDIPTV_PORT:-9797}:${HDIPTV_PORT:-9797}"
+```
+
+桥接网络的 IPv6 默认不可用，依赖 IPv6 的频道会出不来。
+
+湖北省内移动宽带用 `docker-compose.hubei.yml`，其他网络用 `docker-compose.yml`；两份除跳过的源不同外，网络设置一致。
 
 ## 五、飞牛 fnOS
 

@@ -10,6 +10,9 @@
 #   docker compose -f docker-compose.hubei.yml up -d
 # 飞牛 / 群晖等 Docker 面板里直接粘贴即可。
 # 要本地构建改代码，用 docker-compose.build.yml（见 README「方式二」）。
+#
+# 默认使用 host 网络：IPv4/IPv6 都直接走 NAS 网络栈，不要写 ports；
+# 端口冲突在 .env 里改 HDIPTV_PORT。host 下 dns: 也不生效（改 NAS 宿主机的 DNS）。
 
 services:
   hd-iptv:
@@ -17,9 +20,10 @@ services:
     container_name: ${CONTAINER_NAME:-hd-iptv}
     restart: unless-stopped
 
-    ports:
-      # 左边是 NAS 上的端口，冲突了改左边（比如 9798:9797）
-      - "${HOST_PORT:-9797}:9797"
+    # host 网络：容器直接用 NAS 的网络栈，IPv4 和 IPv6 都通（桥接网络默认只有
+    # IPv4，运营商官方源的 IPv6 边缘会出不来）；反代拿到的 Host 头和真实来源
+    # IP 更准，也能拿到真实局域网 IP。host 模式下不要写 ports/dns（都不生效）。
+    network_mode: host
 
     volumes:
       - ${CONFIG_DIR:-./config}:/app/config
@@ -27,6 +31,8 @@ services:
 
     environment:
       TZ: ${TZ:-Asia/Shanghai}
+      # 监听端口（host 模式下就是 NAS 的端口）。冲突了在 .env 里改 HDIPTV_PORT。
+      HDIPTV_PORT: "${HDIPTV_PORT:-9797}"
       # 刻意写死、不读 .env 里的 HDIPTV_SKIP_SOURCES：那份 .env 是给通用版
       # 用的，默认值是「运营商官方源」，读过来会把这一份想启用的源正好跳过。
       # 这里只跳过两条全国聚合源，「运营商官方源」保持启用；想连官方源一起
@@ -55,7 +61,7 @@ services:
       HDIPTV_AUTO_REGION: "${HDIPTV_AUTO_REGION:-1}"
 
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9797/health', timeout=3).status==200 else 1)"]
+      test: ["CMD", "python", "-c", "import os,urllib.request,sys; p=os.environ.get('HDIPTV_PORT','9797'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % p, timeout=3).status==200 else 1)"]
       interval: 30s
       timeout: 5s
       start_period: 20s

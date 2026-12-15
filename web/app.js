@@ -254,16 +254,39 @@ async function loadStatus() {
     const banner = $("relayBanner");
     if (banner) {
       const blocked = relay.blocked_for || 0;
-      if (blocked > 0) {
+      // 这几个计数是「自容器启动以来」的累计值，不会清零。只有最近 60 秒内
+      // 还在失败（或正在限流）才算「现在有问题」，用黄色警示；更早的失败
+      // 降成灰色信息条，否则白天限流一次，黄条会一直挂到下次重启吓人。
+      const failAgo = relay.last_failure_ago;
+      const dnsAgo = relay.last_dns_failure_ago;
+      const failRecent = failAgo != null && failAgo <= 60;
+      const dnsRecent = dnsAgo != null && dnsAgo <= 60;
+      const lastMsg = relay.last_failure || (relay.errors && relay.errors[0]) || "";
+      const dnsMsg = relay.last_dns_failure || (relay.dns_errors && relay.dns_errors[0]) || "";
+      const showBanner = (text, warning) => {
         banner.hidden = false;
-        banner.textContent =
+        banner.className = warning ? "banner" : "banner quiet";
+        banner.textContent = text;
+      };
+      const agoText = (sec) => {
+        if (sec == null) return "时间未知";
+        if (sec < 5) return "刚刚";
+        if (sec < 60) return `${Math.round(sec)} 秒前`;
+        if (sec < 3600) return `${Math.round(sec / 60)} 分钟前`;
+        if (sec < 86400) return `${Math.round(sec / 3600)} 小时前`;
+        return `${Math.round(sec / 86400)} 天前`;
+      };
+      if (blocked > 0) {
+        showBanner(
           `上游正在按 IP 限流，约 ${blocked} 秒内会放慢去要新地址的节奏（避免越要越死）。` +
-          "正在播的台会用上一份清单顶住，卡一下会自动接回来；这时候连着切台更容易卡。";
-      } else if (relay.failures > 0) {
+          "正在播的台会用上一份清单顶住，卡一下会自动接回来；这时候连着切台更容易卡。",
+          true,
+        );
+      } else if (failRecent) {
         // 这三类失败的成因完全不一样，以前一律写成「上游拒绝过 N 次」，还会把
         // 最近一次的原始文案直接塞进括号里（比如「上游返回 200」）——看起来
         // 像「拒绝了 17 次，返回的却是 200」，自相矛盾。按成因分别说话。
-        const latest = (relay.errors && relay.errors[0]) || "";
+        const latest = lastMsg;
         const throttled = /40[13]\b|417/.test(latest);
         const blank = /空内容/.test(latest);
         const offline = /返回 0/.test(latest);
@@ -277,25 +300,45 @@ async function loadStatus() {
         // 解析失败不占 failures（那是本机的事），但两类同时出现时也不能被
         // 上面那句盖住——三种原因要修的地方完全不同。
         const dnsHint = relay.dns_failures > 0
-          ? ` 另有 ${relay.dns_failures} 次本机域名解析失败（请求没发出去），先把容器的 DNS 换成 223.5.5.5。`
+          ? ` 另有 ${relay.dns_failures} 次本机域名解析失败（请求没发出去），先把 NAS 宿主机的 DNS 换成 223.5.5.5。`
           : "";
         // 「发了略旧的清单」是每一轮刷新迟到都会做的正常动作，不是失败次数，
         // 不能写成「其中 N 次」——那会让人以为 N 是 failures 的子集（出现过 43 > 17）。
         const staleHint = relay.stale_served > 0
           ? `另外有 ${relay.stale_served} 次先发了略旧的清单顶着（正常节奏，不计入失败）。`
           : "";
-        banner.hidden = false;
-        banner.textContent =
-          `取清单累计失败 ${relay.failures} 次${latest ? `，最近一次是「${latest}」` : ""}。` +
-          why + staleHint + dnsHint;
-      } else if (relay.dns_failures > 0) {
+        showBanner(
+          `最近还在取清单失败（累计 ${relay.failures} 次，最近一次在 ${agoText(failAgo)}` +
+          `${latest ? `，原因「${latest}」` : ""}）。` + why + staleHint + dnsHint,
+          true,
+        );
+      } else if (dnsRecent) {
         // 本机解析失败和上游拒绝是两件事：请求一个字节都没发出去，
         // 等解封、换 IP 都没有用，该查的是 NAS 自己的 DNS。
-        const detail = (relay.dns_errors && relay.dns_errors[0]) ? `（${relay.dns_errors[0]}）` : "";
-        banner.hidden = false;
-        banner.textContent =
-          `本机域名解析异常 ${relay.dns_failures} 次${detail}——这不是上游限流，请求还没发出去。` +
-          "通常是 NAS 的 DNS 或路由器解析抽风，15 秒内会自动重试；一直这样就把容器的 DNS 换成 223.5.5.5 或 119.29.29.29。";
+        showBanner(
+          `本机域名解析异常（累计 ${relay.dns_failures} 次，最近一次在 ${agoText(dnsAgo)}` +
+          `${dnsMsg ? `，${dnsMsg}` : ""}）——这不是上游限流，请求还没发出去。` +
+          "通常是 NAS 的 DNS 或路由器解析抽风，15 秒内会自动重试；一直这样就把 NAS 宿主机的 DNS 换成 223.5.5.5 或 119.29.29.29。",
+          true,
+        );
+      } else if (relay.failures > 0 || relay.dns_failures > 0) {
+        const parts = [];
+        if (relay.failures > 0) {
+          parts.push(
+            `上游取清单失败 ${relay.failures} 次（最近一次在 ${agoText(failAgo)}` +
+            `${lastMsg ? `：${lastMsg}` : ""}）`,
+          );
+        }
+        if (relay.dns_failures > 0) {
+          parts.push(`本机域名解析异常 ${relay.dns_failures} 次（最近一次在 ${agoText(dnsAgo)}）`);
+        }
+        const staleHint = relay.stale_served > 0
+          ? `另有 ${relay.stale_served} 次用略旧的清单顶住（正常节奏，不计入失败）。`
+          : "";
+        showBanner(
+          `已恢复，当前没有在限流。历史累计（自本次启动）：${parts.join("；")}。` + staleHint,
+          false,
+        );
       } else {
         banner.hidden = true;
       }

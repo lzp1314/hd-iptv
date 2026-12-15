@@ -1377,6 +1377,13 @@ class Relay:
         # 让人以为是上游在拒——实际是 NAS 的 DNS 或路由器抽风。
         self.dns_failures = 0
         self.stale_served = 0                                 # 用旧清单兜住的次数
+        # 最近一次失败的**时间**和原因。计数是自本次启动累计、永不清零，面板
+        # 要判断「现在还在失败」还是「早就恢复了」只能靠时间戳——否则白天
+        # 限流一次，黄条会挂一整天。
+        self.last_failure_at = 0.0
+        self.last_failure_message = ""
+        self.last_dns_failure_at = 0.0
+        self.last_dns_failure_message = ""
         # 面板上「出口退避」那一格的数字，跟着按台的退避一起动。
         # **只给面板看，不再参与调度**：以前它会让一个台被拒就停掉所有台的
         # 后台刷新，等于别人一个坏台害你看不了 CCTV-1。
@@ -1759,8 +1766,12 @@ class Relay:
                     self._errors[slug] = message
                     if local_dns:
                         self.dns_failures += 1
+                        self.last_dns_failure_at = now
+                        self.last_dns_failure_message = message
                     else:
                         self.failures += 1
+                        self.last_failure_at = now
+                        self.last_failure_message = message
                 stale = self._cache.get(slug)
                 if _BLACKOUT in message:
                     # 版权停播要按节目冷却，而不是按「秒」重试。
@@ -1943,8 +1954,12 @@ class Relay:
             # 本机解析失败和「上游拒绝」分开记：面板要说的是人能动手的那件事。
             if dns:
                 self.dns_failures += 1
+                self.last_dns_failure_at = now
+                self.last_dns_failure_message = message
             else:
                 self.failures += 1
+                self.last_failure_at = now
+                self.last_failure_message = message
             if "403" in message:
                 hits = self._retry_hits.get(slug, 0)
                 self._retry_hits[slug] = hits + 1
@@ -2043,6 +2058,14 @@ class Relay:
             "failures": self.failures,
             "dns_failures": self.dns_failures,
             "stale_served": self.stale_served,
+            # 最近一次失败距今多少秒（从未失败是 None）和当时的原因：
+            # 面板据此区分「正在失败」和「历史累计、已经恢复」。
+            "last_failure_ago": round(now - self.last_failure_at, 1) if self.last_failure_at else None,
+            "last_failure": self.last_failure_message,
+            "last_dns_failure_ago": (
+                round(now - self.last_dns_failure_at, 1) if self.last_dns_failure_at else None
+            ),
+            "last_dns_failure": self.last_dns_failure_message,
             # 出口预算用光的次数：说明播放器在批量扫台，不是故障
             "throttled": self.throttled,
             # 出口被限流时，没缓存的台会被直接挡回来，面板据此提示等一下

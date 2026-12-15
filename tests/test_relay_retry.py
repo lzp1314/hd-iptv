@@ -142,6 +142,12 @@ class FailureReasonTest(unittest.TestCase):
         self.assertIn("域名解析失败", str(ctx.exception), "错误文案里要有真实原因")
         self.assertEqual(r.dns_failures, 1, "DNS 失败单独记")
         self.assertEqual(r.failures, 0, "不能混进「上游拒绝」")
+        stats = r.stats()
+        self.assertIsNotNone(stats["last_dns_failure_ago"], "DNS 失败要记最近发生时间")
+        self.assertLess(stats["last_dns_failure_ago"], 5, "刚发生的失败距今应接近 0")
+        self.assertIn("域名解析失败", stats["last_dns_failure"])
+        self.assertIsNone(stats["last_failure_ago"], "没发生上游失败时不能编一个时间")
+        self.assertEqual(stats["last_failure"], "")
 
     def test_dns_failure_backs_off_longer(self) -> None:
         r = _relay({"1.m3u8": [(0, "")]}, note="DNS 解析超时")
@@ -160,6 +166,28 @@ class FailureReasonTest(unittest.TestCase):
         self.assertIn("TimeoutError", str(ctx.exception))
         self.assertEqual(r.failures, 1)
         self.assertEqual(r.dns_failures, 0)
+        stats = r.stats()
+        self.assertIsNotNone(stats["last_failure_ago"])
+        self.assertIn("TimeoutError", stats["last_failure"])
+        self.assertIsNone(stats["last_dns_failure_ago"], "上游失败不能写到 DNS 那一格")
+
+    def test_recovery_keeps_last_failure_for_history(self) -> None:
+        """恢复后累计失败不清零，但保留最近失败时间/原因供面板区分「已恢复」。"""
+        r = _relay({"1.m3u8": [(0, "")]}, note="TimeoutError: timed out")
+        with self.assertRaises(RelayError):
+            r.playlist("cctv6")
+        first = r.stats()
+        self.assertIsNotNone(first["last_failure_ago"])
+
+        r.script["1.m3u8"] = [(200, MASTER)]
+        r._next_try.clear()
+        text = r.playlist("cctv6")
+        self.assertEqual(text.count("#EXTINF"), 2, "恢复后应能正常取到清单")
+        after = r.stats()
+        self.assertEqual(after["failures"], 1, "累计计数不清零")
+        self.assertIsNotNone(after["last_failure_ago"], "最近失败时间要保留，面板据此显示「已恢复」")
+        self.assertGreaterEqual(after["last_failure_ago"], first["last_failure_ago"])
+        self.assertIn("TimeoutError", after["last_failure"])
 
     def test_empty_200_is_not_reported_as_200(self) -> None:
         """200 但正文是空的：既不是成功也不是「拒绝」，文案必须说清楚。

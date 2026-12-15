@@ -8,7 +8,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONIOENCODING=utf-8 \
     LANG=C.UTF-8 \
-    TZ=Asia/Shanghai
+    TZ=Asia/Shanghai \
+    HDIPTV_PORT=9797
 
 # slim 镜像里没有 zoneinfo，只设 TZ 不会生效，日志会走 UTC、比北京时间慢 8 小时
 RUN apt-get update \
@@ -29,7 +30,9 @@ RUN mkdir -p /app/output /app/config
 
 EXPOSE 9797
 
+# 端口由 HDIPTV_PORT 决定（默认 9797）。host 网络下它就是 NAS 上的端口；
+# 健康检查也跟着同一个变量走，改端口只需要改这一处。
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9797/health', timeout=3).status==200 else 1)"
+    CMD python -c "import os,urllib.request,sys; p=os.environ.get('HDIPTV_PORT','9797'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % p, timeout=3).status==200 else 1)"
 
-CMD ["python", "-m", "iptvhd", "serve", "--host", "0.0.0.0", "--port", "9797"]
+CMD ["sh", "-c", "exec python -m iptvhd serve --host 0.0.0.0 --port ${HDIPTV_PORT:-9797}"]
