@@ -231,6 +231,47 @@ class TestProtocol(unittest.TestCase):
         self.assertIn("AppVersion" , c.calls[0][1]["headers"])
         self.assertEqual(c.calls[0][1]["headers"]["AppVersion"], 2600037000)
 
+    def test_no_appcode_header(self):
+        """2026-12 平台按旧终端拒绝带 appCode 的换票请求（BLACK_APP_OR_TERMINAL）。
+
+        新版、旧版游客高清、以及原本就免 appCode 的 CCTV5 都不得再带这个头。
+        """
+        data = {
+            "rid": "SUCCESS",
+            "body": {
+                "urlInfo": {"url": "http://dispatch.example.com/play", "rateType": 2},
+                "auth": {"logined": False},
+            },
+        }
+        cases = [
+            ("608807420", 2, ""),        # 新版标清
+            ("608807420", 3, ""),        # 游客高清（旧版签名）
+            ("641886683", 3, ""),        # CCTV5
+            ("608807420", 3, "u1"),      # 有账号的新版
+        ]
+        for pid, rate, uid in cases:
+            with self.subTest(pid=pid, rate=rate, uid=uid):
+                c = FakeClient([json_resp(data)])
+                token = "SECRET123" if uid else ""
+                migu.ticket(pid, rate, user_id=uid, token=token, client=c, attempts=1)
+                headers = c.calls[0][1]["headers"]
+                self.assertFalse([k for k in headers if k.lower() == "appcode"],
+                                 f"不应发送 appCode: {headers}")
+
+    def test_black_app_is_not_rate_limit(self):
+        """平台判成旧终端时直接报错，不计入限流冷却。"""
+        data = {"code": "401", "rid": "BLACK_APP_OR_TERMINAL",
+                "message": "为了保障您的个人信息安全和更好的用户体验，请更新至最新版本"}
+        for rate in (2, 3):
+            with self.subTest(rate=rate):
+                migu.reset_state()
+                c = FakeClient([json_resp(data), json_resp(data)])
+                with self.assertRaises(migu.MiguUnavailable) as cm:
+                    migu.ticket("608807420", rate, client=c, attempts=2, pause=0)
+                self.assertIn("更新至最新版本", str(cm.exception))
+                self.assertFalse(migu.denied())
+                self.assertEqual(len(c.calls), 1)
+
     def test_edge_location_reads_302_location_only(self):
         """边缘解析：读一次 302 的 Location，不跟随、不读清单。"""
         resp = Response(status=302, headers={"location": "http://edge.example.com/live/index.m3u8?x=1"})

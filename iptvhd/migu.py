@@ -286,9 +286,9 @@ def ticket(
             "X-UP-CLIENT-CHANNEL-ID": "2600037000-99000-200300220100002",
             "Accept": "application/json",
         }
-        # 两个赛事频道开了 flv 就没有回放，按平台约定不带这个头
-        if pid not in ("641886683", "641886773"):
-            headers["appCode"] = "miguvideo_default_android"
+        # 不要带 appCode。2026-12 起平台把带 appCode=miguvideo_default_android 的
+        # 换票请求判成旧终端：401 BLACK_APP_OR_TERMINAL「请更新至最新版本」，
+        # 不带该头（包括 CCTV5/5+）即正常 SUCCESS，签名与其余头部不变。
         # 标清一律按游客请求，这样回包里的登录状态才有判假的意义
         sends_account = rate != 2 and bool(user_id and token)
         if sends_account:
@@ -333,7 +333,8 @@ def ticket(
 
         if rid != "SUCCESS" or not raw:
             last = _fail_text(data)
-            if rid in ("TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT"):
+            if rid in ("TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT",
+                       "BLACK_APP_OR_TERMINAL"):
                 raise MiguUnavailable(last)
             note_denied()
             time.sleep(pause)
@@ -403,8 +404,8 @@ def ticket_guest_hd(
             "TerminalId": "android",
             "X-UP-CLIENT-CHANNEL-ID": _CHANNEL_ID_HD,
         }
-        if pid not in ("641886683", "641886773"):
-            headers["appCode"] = "miguvideo_default_android"
+        # 同样不带 appCode：带旧版 appCode 会被平台按「旧终端」拒绝（BLACK_APP_OR_TERMINAL），
+        # 不带时旧版签名才能正常换来高清票。
         extra = ("&h265N=true" if h265 else "") + (
             "&4kvivid=true&2Kvivid=true&vivid=2" if hdr else ""
         )
@@ -431,7 +432,8 @@ def ticket_guest_hd(
         raw = str(info.get("url") or "")
         if rid != "SUCCESS" or not raw:
             last = _fail_text(data)
-            if rid in ("TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT"):
+            if rid in ("TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT",
+                       "BLACK_APP_OR_TERMINAL"):
                 raise MiguUnavailable(last)
             note_denied()
             time.sleep(pause)
