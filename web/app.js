@@ -9,6 +9,11 @@ let settingsDirty = false;
 let flyLogoSaving = false;
 let flyLogoSavedAt = 0;
 const FLY_LOGO_GRACE = 6000;
+// 最近一次 /api/status 原文：模块卡片渲染「更新中…」要读 update_module。
+let lastStatus = null;
+// 面板「更新此源」的前端观察器：轮询更新状态、显示进度与完成结果。
+let moduleWatch = null;       // { name, startedAt, before, own }
+let moduleWatchTimer = 0;
 
 // 面板上展示的地址，优先级从高到低：
 //   1. 手填的「对外地址」public_url —— 用户明确指定，最权威；
@@ -222,6 +227,7 @@ async function loadStatus() {
   try {
     const r = await fetch("api/status", { cache: "no-store" });
     const d = await r.json();
+    lastStatus = d;
     $("version").textContent = "v" + (d.version || "-");
     const rep = d.report || {};
 
@@ -446,6 +452,9 @@ function fillSettings(s) {
   const builtins = Array.isArray(catalog.builtins) ? catalog.builtins : [];
   const others = Array.isArray(catalog.others) ? catalog.others : [];
   if ($("builtinModules")) {
+    const stNow = lastStatus || {};
+    const runningNow = !!stNow.running;
+    const busyModule = runningNow ? String(stNow.update_module || "") : "";
     $("builtinModules").innerHTML = builtins.map((m) => {
       const name = String(m.name || "");
       const members = Array.isArray(m.members) ? m.members : [];
@@ -454,10 +463,13 @@ function fillSettings(s) {
       const count = Number(m.count) || 0;
       const collected = Number(m.collected) || 0;
       const statusCls = m.enabled ? "on" : "off";
+      const busy = busyModule === name;
       // count = 当前列表里真有的频道；collected = 历史采集条数。
       // 开着却一条都没进列表时，别拿历史数字冒充"抓到 N 个"，要明确催一次更新。
       let statusTxt;
-      if (!m.enabled) {
+      if (busy) {
+        statusTxt = "◌ 正在更新这个源…（采集与探测需要一会儿，完成后自动刷新）";
+      } else if (!m.enabled) {
         statusTxt = `○ 已关闭 · 上次抓到 ${collected || count} 个频道`;
       } else if (count > 0) {
         statusTxt = `● 正常 · 抓到 ${count} 个频道`;
@@ -477,11 +489,19 @@ function fillSettings(s) {
       const detail = members.length
         ? `包含底层源：${members.map(esc).join("、")}`
         : "当前配置里没有这一组的底层源，打开后下一轮才会采集。";
-      // 关闭的模块不给「更新此源」：开关关着时订阅也会把它过滤掉，更新了看不到
-      const updateBtn = m.enabled
-        ? `<button type="button" class="builtin-update" data-update="${esc(name)}">更新此源</button>`
-        : `<button type="button" class="builtin-update" disabled title="先打开开关再更新">更新此源</button>`;
-      return `<div class="builtin-module" data-module="${esc(name)}">`
+      // 关闭的模块不给「更新此源」：开关关着时订阅也会把它过滤掉，更新了看不到。
+      // 更新进行中时按钮保持禁用并写「更新中…」，等 5 秒轮询重绘也不会被还原成可点。
+      let updateBtn;
+      if (!m.enabled) {
+        updateBtn = `<button type="button" class="builtin-update" disabled title="先打开开关再更新">更新此源</button>`;
+      } else if (busy) {
+        updateBtn = `<button type="button" class="builtin-update is-busy" disabled>更新中…</button>`;
+      } else if (runningNow) {
+        updateBtn = `<button type="button" class="builtin-update" disabled title="正在更新别的源，等它完成后再试">更新此源</button>`;
+      } else {
+        updateBtn = `<button type="button" class="builtin-update" data-update="${esc(name)}">更新此源</button>`;
+      }
+      return `<div class="builtin-module${busy ? " is-updating" : ""}" data-module="${esc(name)}">`
         + `<div class="builtin-head">`
         + `<label class="builtin-toggle">`
         + `<input type="checkbox" class="module-switch"${m.enabled ? " checked" : ""}>`
@@ -489,7 +509,7 @@ function fillSettings(s) {
         + `<button type="button" class="builtin-name">${esc(name)}</button>`
         + `<span class="module-type">${types.map(esc).join(" / ")}</span>`
         + `</div>`
-        + `<p class="builtin-status ${statusCls}">${esc(statusTxt)}</p>`
+        + `<p class="builtin-status ${busy ? "busy" : statusCls}">${esc(statusTxt)}</p>`
         + (chips ? `<div class="builtin-chips">${chips}</div>` : `<p class="hint">${detail}</p>`)
         + `<div class="builtin-actions">`
         + updateBtn
@@ -515,7 +535,10 @@ function fillSettings(s) {
       return `<span class="builtin-chip" title="${esc(names.join("、"))}">${esc(c)} ${esc(preview)}${esc(more)}</span>`;
     }).join("");
     let kidStatus;
-    if (!kidsOn) {
+    const kidsBusy = runningNow && busyModule === "少儿频道";
+    if (kidsBusy) {
+      kidStatus = "◌ 正在更新这个源…（采集与探测需要一会儿，完成后自动刷新）";
+    } else if (!kidsOn) {
       kidStatus = `○ 已关闭 · 上次抓到 ${kidsCollected || kidsCount} 个频道`;
     } else if (kidsCount > 0) {
       kidStatus = `● 正常 · 抓到 ${kidsCount} 个频道 · 主订阅含「少儿频道」分组`;
@@ -524,20 +547,30 @@ function fillSettings(s) {
     } else {
       kidStatus = "● 已开启 · 还没抓到频道，点「更新此源」";
     }
+    let kidsBtn;
+    if (!kidsOn) {
+      kidsBtn = `<button type="button" class="builtin-update" disabled title="先打开开关再更新">更新此源</button>`;
+    } else if (kidsBusy) {
+      kidsBtn = `<button type="button" class="builtin-update is-busy" disabled>更新中…</button>`;
+    } else if (runningNow) {
+      kidsBtn = `<button type="button" class="builtin-update" disabled title="正在更新别的源，等它完成后再试">更新此源</button>`;
+    } else {
+      kidsBtn = `<button type="button" class="builtin-update" data-update="少儿频道">更新此源</button>`;
+    }
     $("builtinModules").insertAdjacentHTML("beforeend",
-      `<div class="builtin-module" data-module="少儿频道">`
+      `<div class="builtin-module${kidsBusy ? " is-updating" : ""}" data-module="少儿频道">`
       + `<div class="builtin-head">`
       + `<label class="builtin-toggle"><input type="checkbox" id="kidsEnabled"${kidsOn ? " checked" : ""}></label>`
       + `<span class="builtin-name">少儿频道</span>`
       + `<span class="module-type">独立少儿源</span>`
       + `</div>`
-      + `<p class="builtin-status ${kidsOn ? "on" : "off"}">${esc(kidStatus)}</p>`
+      + `<p class="builtin-status ${kidsBusy ? "busy" : (kidsOn ? "on" : "off")}">${esc(kidStatus)}</p>`
       + (kidChips ? `<div class="builtin-chips">${kidChips}</div>` : "")
       + `<div class="kids-cartoon-row"${kidsOn ? "" : " hidden"}>`
       + `<label class="chk"><input type="checkbox" id="kidsCartoons"${kidsCartoon ? " checked" : ""}>`
       + `包含动画轮播（海绵宝宝等，内容由上游决定）</label></div>`
       + `<div class="builtin-actions">`
-      + `<button type="button" class="builtin-update" data-update="少儿频道"${kidsOn ? "" : ` disabled title="先打开开关再更新"`}>更新此源</button>`
+      + kidsBtn
       + `<button type="button" class="builtin-config-btn" data-config="少儿频道">配置 ›</button>`
       + `</div>`
       + `</div>`);
@@ -673,7 +706,7 @@ function closeModuleModal() {
 
 // 两个分区各有一颗「保存」，都提交同一份设置（表单控件在 DOM 里始终存在，
 // 只是当前页看不到）；按钮和结果提示按传入的 id 区分，不写死。
-async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote") {
+async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", refreshAfter = true) {
   const btn = $(btnId);
   const note = $(noteId);
   let payload = {
@@ -746,6 +779,7 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote") 
     if (miguToken) payload.migu_token = miguToken;
   }
   btn.disabled = true;
+  let saveOk = true;
   try {
     const r = await fetch("api/settings", {
       method: "POST",
@@ -754,6 +788,7 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote") 
     });
     const d = await r.json();
     if (d.error) throw new Error(d.error);
+    settings = d.settings || settings;
     settingsDirty = false;
     // 密码一变，当前这个地址就失效了：要么跳到新地址，要么回首页。
     // 不跳的话，接下来的轮询全部 401，页面会显示「无法连接服务」。
@@ -765,7 +800,7 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote") 
         ? "密码已改，正在跳到新地址…"
         : "已关闭访问密码，正在返回首页…";
       setTimeout(() => { location.href = home; }, 500);
-      return;
+      return true;
     }
     if (btnId === "btnModuleSave") {
       const st = d.settings || {};
@@ -828,12 +863,14 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote") 
         + `自动按省取源${d.settings.auto_region === false ? "关闭" : "开启"}。`
         + "播放器里的地址如果变了，重新拉一次列表即可。";
     }
-    await refresh();
+    if (refreshAfter) await refresh();
   } catch (e) {
+    saveOk = false;
     note.textContent = "保存失败：" + e.message;
   } finally {
     btn.disabled = false;
   }
+  return saveOk;
 }
 
 async function loadRegionOptions() {
@@ -1208,22 +1245,157 @@ async function triggerUpdate() {
 // 先把当前所有开关（用户刚打开/关掉的）保存下去，再带模块名触发增量更新——
 // 这样新打开的模块此刻是 enabled 状态，后端才采得到；顺序反了会漏采。
 // 分开两个请求而不是塞进一个接口，是为了复用已有的设置保存逻辑（含密码校验）。
-async function updateOneModule(name) {
-  // 专用提示条：moduleStatus 会被 5 秒轮询的 fillSettings 改写，进度/结果放这里才留得住
+
+// 专用提示条：moduleStatus 会被 5 秒轮询的 fillSettings 改写，进度/结果放这里才留得住。
+function setModuleUpdateNote(text, cls) {
   const note = $("moduleUpdateNote");
-  const setNote = (text, cls) => {
-    if (!note) return;
-    note.hidden = false;
-    note.textContent = text;
-    note.className = "hint result" + (cls ? " " + cls : "");
-  };
-  // 找到这张卡片上的按钮并临时禁用，避免连点触发两次
+  if (!note) return;
+  note.hidden = false;
+  note.className = "hint result" + (cls ? " " + cls : "");
+  note.textContent = text;
+}
+
+function fmtElapsed(sec) {
+  const total = Math.max(0, Math.round(Number(sec) || 0));
+  if (total < 60) return `${total} 秒`;
+  return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
+}
+
+// 当前某模块在列表里有多少频道（用于更新前后对比）。
+function moduleCardCount(name) {
+  const mods = (settings && settings.modules) || {};
+  if (name === "少儿频道") return Number((mods.kids || {}).count) || 0;
+  const all = (mods.builtins || []).concat(mods.others || []);
+  const hit = all.find((m) => String(m.name || "") === name);
+  return hit ? Number(hit.count) || 0 : 0;
+}
+
+// 从运行日志里挑出最后一条属于采集/探测阶段的进度，整理成「探测 26/91（29%）」。
+// 找不到进度行就用最后一条阶段日志截断显示，至少让人看到它在动。
+function updateProgressSummary(d) {
+  const logs = Array.isArray(d && d.logs) ? d.logs : [];
+  const stage = /^\[(?:采集|模板|源|抽测|探测|官方源|去重|归一化|分组|匹配|剔除|过滤|增量|写盘|输出)/;
+  let chosen = "";
+  for (let i = logs.length - 1; i >= 0; i--) {
+    const body = String(logs[i] || "").trim().replace(/^\[\d{1,2}:\d{2}:\d{2}\]\s*/, "");
+    if (stage.test(body)) { chosen = body; break; }
+  }
+  if (!chosen) return "";
+  const tag = (chosen.match(/^\[([^\]]+)\]/) || [null, ""])[1];
+  const frac = chosen.match(/(\d+)\s*\/\s*(\d+)/);
+  if (frac) {
+    const done = Number(frac[1]);
+    const total = Number(frac[2]);
+    const pct = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : 0;
+    return `${tag ? tag + " " : ""}${done}/${total}（${pct}%）`;
+  }
+  const text = tag ? chosen.replace(/^\[[^\]]+\]\s*/, "") : chosen;
+  return text.length > 56 ? text.slice(0, 56) + "…" : text;
+}
+
+function stopModuleWatch() {
+  moduleWatch = null;
+  if (moduleWatchTimer) {
+    clearTimeout(moduleWatchTimer);
+    moduleWatchTimer = 0;
+  }
+}
+
+// 更新是异步任务：每秒查一次状态，把进度写进提示条；结束后给出完成/失败结果。
+async function pollModuleWatch() {
+  moduleWatchTimer = 0;
+  const watch = moduleWatch;
+  if (!watch) return;
+  let d;
+  try {
+    const r = await fetch("api/status", { cache: "no-store" });
+    d = await r.json();
+  } catch (e) {
+    if (moduleWatch === watch) {
+      setModuleUpdateNote(`正在更新「${watch.name}」，暂时连不上服务（${e.message || e}），重试中…`, "busy");
+      moduleWatchTimer = setTimeout(pollModuleWatch, 1500);
+    }
+    return;
+  }
+  if (moduleWatch !== watch) return;  // 已被新的任务观察取代
+  lastStatus = d;
+  if (d.running) {
+    const elapsed = d.update_elapsed != null
+      ? d.update_elapsed : (Date.now() - watch.startedAt) / 1000;
+    const prog = updateProgressSummary(d);
+    setModuleUpdateNote(
+      `正在只更新「${watch.name}」… 已用 ${fmtElapsed(elapsed)}`
+      + (prog ? ` · ${prog}` : "")
+      + "。采集和探测是串行的，需要一会儿；完成后这里会自动显示结果。",
+      "busy"
+    );
+    // 立刻把卡片状态改成「更新中…」，不等 5 秒轮询
+    if (!settingsDirty && d.settings) {
+      settings = d.settings;
+      fillSettings(settings);
+    }
+    moduleWatchTimer = setTimeout(pollModuleWatch, 1000);
+    return;
+  }
+  // 任务已结束
+  stopModuleWatch();
+  if (d.settings && !settingsDirty) settings = d.settings;
+  const secs = d.last_duration != null
+    ? d.last_duration : (Date.now() - watch.startedAt) / 1000;
+  if (d.last_error) {
+    setModuleUpdateNote(`「${watch.name}」更新失败（用时 ${fmtElapsed(secs)}）：${d.last_error}`, "err");
+  } else {
+    const after = moduleCardCount(watch.name);
+    const total = Number(((d.report || {}).channels_matched)) || 0;
+    const delta = after - watch.before;
+    const detail = after > 0
+      ? `本模块现有 ${after} 个频道${delta > 0 ? `（本次新增 ${delta} 个）` : "（数量没有增加）"}，`
+        + `列表共 ${total || "-"} 个频道。`
+      : "本次没有采到可用频道，原因见「运行日志」。";
+    setModuleUpdateNote(`「${watch.name}」更新完成（用时 ${fmtElapsed(secs)}）：` + detail);
+  }
+  // 结果文件刚换，刷新频道和卡片计数；注意放在写提示之后，refresh 不会再覆盖提示条
+  await refresh();
+}
+
+async function updateOneModule(name) {
+  // 当前已有任务在跑：不重复触发，直接说明在更新哪个、为什么按钮不可用
+  if (lastStatus && lastStatus.running) {
+    const active = String(lastStatus.update_module || "");
+    setModuleUpdateNote(
+      active
+        ? `已有任务正在更新「${active}」，等它完成后再点「${name}」。`
+        : "已有全量更新在跑，等它完成后再点「更新此源」。",
+      "busy"
+    );
+    return;
+  }
+  // 找到这张卡片上的按钮立刻进入「更新中…」，同时禁用避免连点
   const card = document.querySelector(`.builtin-module[data-module="${CSS.escape(name)}"]`);
   const btn = card ? card.querySelector("[data-update]") : null;
-  if (btn) btn.disabled = true;
+  const restoreBtn = () => {
+    if (!btn) return;
+    btn.disabled = false;
+    btn.textContent = "更新此源";
+    btn.classList.remove("is-busy");
+  };
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "更新中…";
+    btn.classList.add("is-busy");
+  }
+  const before = moduleCardCount(name);
+  const startedAt = Date.now();
+  setModuleUpdateNote(`正在保存开关并启动只更新「${name}」…`, "busy");
   try {
-    await saveSettings("btnModuleSave", "moduleNote");
-    setNote(`已保存开关，正在只更新「${name}」…`);
+    // 不在这里整页刷新：等更新跑完再刷新，避免中途按钮被重绘回可点状态
+    const saved = await saveSettings("btnModuleSave", "moduleNote", false);
+    if (saved === false) {
+      setModuleUpdateNote(`「${name}」未更新：上面的开关保存失败，先处理保存提示。`, "err");
+      restoreBtn();
+      return;
+    }
+    setModuleUpdateNote(`开关已保存，正在启动只更新「${name}」…`, "busy");
     const r = await fetch("api/update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1231,16 +1403,37 @@ async function updateOneModule(name) {
     });
     const d = await r.json();
     if (d.error) throw new Error(d.error);
-    setNote(
-      d.started
-        ? `已开始只更新「${name}」，其它源保持不动。完成后订阅会包含所有已启用的源。`
-        : (d.message || "已有任务在执行，稍后再试。")
-    );
+    if (d.started) {
+      stopModuleWatch();
+      moduleWatch = { name, startedAt, before };
+      lastStatus = Object.assign({}, lastStatus || {}, { running: true, update_module: name });
+      setModuleUpdateNote(
+        `已开始只更新「${name}」，其它源保持不动。正在采集和探测，进度会实时显示在这里…`,
+        "busy"
+      );
+      if (!settingsDirty && settings) fillSettings(settings);
+      moduleWatchTimer = setTimeout(pollModuleWatch, 400);
+    } else {
+      // 后端说已有任务：把那个任务的进度也接过来显示，别只弹一句「已有任务」
+      const active = String(d.active_module || (lastStatus && lastStatus.update_module) || "");
+      if (active) {
+        stopModuleWatch();
+        moduleWatch = { name: active, startedAt: Date.now(), before: moduleCardCount(active) };
+        lastStatus = Object.assign({}, lastStatus || {}, { running: true, update_module: active });
+        setModuleUpdateNote(
+          `已有任务正在更新「${active}」，等它完成后再试「${name}」；下面是它的进度…`,
+          "busy"
+        );
+        if (!settingsDirty && settings) fillSettings(settings);
+        moduleWatchTimer = setTimeout(pollModuleWatch, 400);
+      } else {
+        setModuleUpdateNote(d.message || "已有任务在执行，稍后再试。", "busy");
+        restoreBtn();
+      }
+    }
   } catch (e) {
-    setNote("更新失败：" + e.message, "err");
-  } finally {
-    // 更新是异步的，稍等再拉一次状态；之后 5 秒轮询会继续跟进进度
-    setTimeout(refresh, 600);
+    setModuleUpdateNote(`「${name}」更新失败：` + (e.message || e), "err");
+    restoreBtn();
   }
 }
 

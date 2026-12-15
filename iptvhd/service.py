@@ -682,6 +682,11 @@ class State:
         self.last_started = ""
         self.last_finished = ""
         self.last_error = ""
+        # 本轮（或上一轮）更新的目标模块：空字符串 = 全量；面板据此在对应卡片上
+        # 显示「更新中…」和进度，避免点了「更新此源」看起来没反应。
+        self.update_module = ""
+        self.last_duration: float | None = None
+        self._run_started = 0.0
         self.report: dict = {}
         self.logs: list[str] = []
         # ---- 频道级线路表 ----
@@ -1047,6 +1052,8 @@ class State:
             if self.running:
                 return False
             self.running = True
+            self.update_module = module
+            self._run_started = time.monotonic()
             self.last_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         threading.Thread(target=self._run, args=(module,), daemon=True).start()
         return True
@@ -1064,6 +1071,9 @@ class State:
         finally:
             with self.lock:
                 self.running = False
+                self.last_duration = (
+                    round(time.monotonic() - self._run_started, 1) if self._run_started else None
+                )
                 self.last_finished = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         threading.Thread(target=self._warm_assets, daemon=True).start()
 
@@ -1587,6 +1597,14 @@ def make_handler(state: State):
                         "last_started": state.last_started,
                         "last_finished": state.last_finished,
                         "last_error": state.last_error,
+                        # 面板「更新此源」反馈：更新的是哪个模块（空=全量）、
+                        # 已跑几秒（运行中）和上一轮总用时（完成后显示）
+                        "update_module": state.update_module,
+                        "update_elapsed": (
+                            round(time.monotonic() - state._run_started, 1)
+                            if state.running and state._run_started else None
+                        ),
+                        "last_duration": state.last_duration,
                         "generated_at": result.get("generated_at", ""),
                         "report": result.get("report", {}),
                         "logs": state.logs[-40:],
@@ -1762,9 +1780,15 @@ def make_handler(state: State):
                 started = state.trigger(module)
                 if started:
                     message = f"已开始只更新「{module}」" if module else "已开始更新"
+                    active = module
                 else:
-                    message = "已有任务在执行"
-                self._json({"started": started, "message": message, "module": module})
+                    active = state.update_module if state.running else ""
+                    message = (
+                        f"已有任务正在更新「{active}」，等它完成后再试"
+                        if active else "已有任务在执行"
+                    )
+                self._json({"started": started, "message": message, "module": module,
+                            "active_module": active})
             elif path == "/api/settings":
                 values = self._body()
                 if values is None:

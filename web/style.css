@@ -216,6 +216,9 @@ main { min-width: 0; padding: 0; }
   color: var(--text);
   line-height: 1.7;
 }
+.hint.result.busy { border-color: var(--accent); background: #eef4ff; color: #1d4f91; }
+.hint.result.ok { border-color: #bbf7d0; background: #f0fdf4; color: #166534; }
+.hint.result.err { border-color: #fecaca; background: #fef2f2; color: #b91c1c; }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0 0; }
 
 .url-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
@@ -409,6 +412,9 @@ code {
 .builtin-status { font-size: 12px; margin: 9px 0 6px; color: var(--muted); }
 .builtin-status.on { color: #1a7f37; }
 .builtin-status.off { color: var(--muted); }
+.builtin-status.busy { color: #1d4f91; animation: pulse 1.4s ease-in-out infinite; }
+.builtin-module.is-updating { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.builtin-update.is-busy:disabled { opacity: .9; border-color: var(--accent); background: var(--accent-soft); color: #1d4f91; }
 /* 少儿频道卡的动画轮播子开关：跟着主开关显隐，样式沿用 .chk */
 .kids-cartoon-row { margin: 6px 0 2px; }
 .kids-cartoon-row[hidden] { display: none; }
