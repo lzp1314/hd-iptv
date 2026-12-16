@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from pathlib import Path
@@ -543,6 +544,77 @@ class TestServiceAndPanel(unittest.TestCase):
         self.assertLess(migu_s.sort_key(), agg.sort_key())
         # 本省运营商源靠真实画质/测速赢咪咕（本省不受影响）
         self.assertLess(local.sort_key(), migu_s.sort_key())
+
+
+class TestRateLimitClassification(unittest.TestCase):
+    """限流归类：版权盾不算限流，未知 rid 不连坐，冷却按阶梯退避。"""
+
+    def setUp(self):
+        migu.reset_state()
+
+    def test_copyright_rid_is_unavailable_and_not_counted(self):
+        """版权盾/已下线直接判不可用：不重试、不计限流。"""
+        cases = (
+            ("COPYRIGHT_SHIELD_INVALID", "版权保护"),
+            ("PROGRAM_OFFLINE", "节目已下线，请尝试其他节目"),
+        )
+        for rid, message in cases:
+            for rate in (2, 3):
+                with self.subTest(rid=rid, rate=rate):
+                    migu.reset_state()
+                    data = {"rid": rid, "message": message}
+                    c = FakeClient([json_resp(data), json_resp(data)])
+                    with self.assertRaises(migu.MiguUnavailable) as cm:
+                        migu.ticket("849116810", rate, client=c, attempts=2, pause=0)
+                    self.assertIn(message, str(cm.exception))
+                    self.assertEqual(len(c.calls), 1)
+                    self.assertFalse(migu.denied())
+
+    def test_unknown_rid_does_not_trip_global_limit(self):
+        """未知业务 rid 只算这一台失败，连撞多次也不会让整个模块进冷却。"""
+        migu.reset_state()
+        data = {"rid": "SOME_NEW_ERROR", "message": "未知错误"}
+        c = FakeClient([json_resp(data)] * (migu._DENY_STREAK * 2))
+        for _ in range(migu._DENY_STREAK * 2):
+            with self.assertRaises(migu.MiguError) as cm:
+                migu.ticket("608807420", 2, client=c, attempts=1, pause=0)
+            self.assertNotIsInstance(cm.exception, migu.MiguUnavailable)
+        self.assertFalse(migu.denied())
+        self.assertEqual(migu._deny_step, 0)
+
+    def test_http_403_counts_and_ladder_grows_until_ok(self):
+        """只有真的 HTTP 403/429 才进限流；冷却阶梯递增，成功一次清零。"""
+        migu.reset_state()
+        c = FakeClient([Response(status=403, body=b"")] * (migu._DENY_STREAK * 2))
+        for _ in range(migu._DENY_STREAK):
+            with self.assertRaises(migu.MiguError):
+                migu.ticket("608807420", 2, client=c, attempts=1, pause=0)
+        self.assertTrue(migu.denied())
+        self.assertEqual(migu._deny_step, 1)
+        # 冷却期内直接拒绝，不再打上游
+        calls = len(c.calls)
+        with self.assertRaises(migu.MiguError) as cm:
+            migu.ticket("608807420", 2, client=c, attempts=1, pause=0)
+        self.assertIn("限流", str(cm.exception))
+        self.assertEqual(len(c.calls), calls)
+
+        # 冷却结束后再撞满一轮：阶梯升到第二档（60 秒）
+        migu._deny_until = 0.0
+        for _ in range(migu._DENY_STREAK):
+            with self.assertRaises(migu.MiguError):
+                migu.ticket("608807420", 2, client=c, attempts=1, pause=0)
+        self.assertEqual(migu._deny_step, 2)
+        self.assertGreater(migu._deny_until - time.time(), 50.0)
+
+        # 成功换到一次票：阶梯和计数一起清零
+        ok = {"rid": "SUCCESS",
+              "body": {"urlInfo": {"url": "http://d.example/p", "rateType": 2},
+                       "auth": {"logined": False}}}
+        c.responses.append(json_resp(ok))
+        migu._deny_until = 0.0
+        migu.ticket("608807420", 2, client=c, attempts=1, pause=0)
+        self.assertEqual(migu._deny_step, 0)
+        self.assertEqual(migu._deny_streak, 0)
 
 
 if __name__ == "__main__":

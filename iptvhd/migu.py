@@ -101,8 +101,20 @@ _pace_last = 0.0
 _deny_lock = threading.Lock()
 _deny_streak = 0
 _deny_until = 0.0
+_deny_step = 0
 _DENY_STREAK = 8
-_DENY_SECONDS = 30.0
+# 限流冷却阶梯：连续撞到限流（403/429）且期间没有成功换过票，每触发一次往后
+# 退一档。固定 30 秒的话，刚放出来就又被拒，反而把惩罚期续上。
+_DENY_SCHEDULE = (30.0, 60.0, 120.0, 300.0, 600.0)
+
+# 平台明确表示「这个台不给你播」的错误码：版权盾、无权限、未上线、已下线、
+# 黑名单终端等。它和限流是两回事——换台、重试、等待都无济于事，所以直接放弃、
+# 不重试，也不计入出口的限流计数（否则东南卫视、海峡卫视两路版权盾就能把
+# 全局冷却顶满，让整个咪咕显示「平台限流中」）。
+_UNAVAILABLE_RIDS = frozenset({
+    "TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT",
+    "BLACK_APP_OR_TERMINAL", "COPYRIGHT_SHIELD_INVALID", "PROGRAM_OFFLINE",
+})
 
 
 def pace(min_gap: float = 0.35) -> None:
@@ -122,28 +134,34 @@ def denied() -> bool:
 
 
 def note_denied() -> None:
-    global _deny_streak, _deny_until
+    """记一次真正的限流（仅 403/429）。连续到阈值后按阶梯冷却。"""
+    global _deny_streak, _deny_until, _deny_step
     with _deny_lock:
         _deny_streak += 1
         if _deny_streak >= _DENY_STREAK:
-            _deny_until = time.time() + _DENY_SECONDS
+            secs = _DENY_SCHEDULE[min(_deny_step, len(_DENY_SCHEDULE) - 1)]
+            _deny_until = time.time() + secs
+            _deny_step += 1
             _deny_streak = 0
 
 
 def note_ok() -> None:
-    global _deny_streak
+    """一次成功换票说明出口已经恢复：计数和冷却阶梯一起清零。"""
+    global _deny_streak, _deny_step
     with _deny_lock:
         _deny_streak = 0
+        _deny_step = 0
 
 
 def reset_state() -> None:
     """测试用：清掉进程内的节拍和冷却状态。"""
-    global _pace_last, _deny_streak, _deny_until
+    global _pace_last, _deny_streak, _deny_until, _deny_step
     with _pace_lock:
         _pace_last = 0.0
     with _deny_lock:
         _deny_streak = 0
         _deny_until = 0.0
+        _deny_step = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -333,10 +351,10 @@ def ticket(
 
         if rid != "SUCCESS" or not raw:
             last = _fail_text(data)
-            if rid in ("TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT",
-                       "BLACK_APP_OR_TERMINAL"):
+            if rid in _UNAVAILABLE_RIDS:
                 raise MiguUnavailable(last)
-            note_denied()
+            # 只有 HTTP 403/429 才是平台限流（上面已记）；未知的业务 rid
+            # 按单台失败处理，不把整个模块推进冷却。
             time.sleep(pause)
             continue
 
@@ -432,10 +450,10 @@ def ticket_guest_hd(
         raw = str(info.get("url") or "")
         if rid != "SUCCESS" or not raw:
             last = _fail_text(data)
-            if rid in ("TIPS_NO_RIGHT", "TIPS_NOT_ONLINE", "TIPS_PLAY_LIMIT",
-                       "BLACK_APP_OR_TERMINAL"):
+            if rid in _UNAVAILABLE_RIDS:
                 raise MiguUnavailable(last)
-            note_denied()
+            # 只有 HTTP 403/429 才是平台限流（上面已记）；未知的业务 rid
+            # 按单台失败处理，不把整个模块推进冷却。
             time.sleep(pause)
             continue
 
