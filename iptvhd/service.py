@@ -614,7 +614,7 @@ def _ysp_resolver(slug: str, ip_mode: str = "auto") -> tuple[str, str]:
     row = ysp.CHANNEL_BY_SLUG.get(slug.lower())
     if row is None:
         raise RelayError(f"未知频道: {slug}")
-    url, _, _ = ysp.resolve(row[2], row[3], row[4], attempts=3, ip_mode=ip_mode)
+    url, _, _ = ysp.resolve(row[2], row[3], row[4], attempts=2, pause=0.4, ip_mode=ip_mode)
     return url, ysp.UA
 
 
@@ -930,6 +930,8 @@ class State:
             "logo_base": s.logo_base,
             # 飞牛影视台标开关：开了就把 tvg-logo 换成已验证的公网直链。
             "fly_logo": s.fly_logo,
+            # 换台预热（只对央视频）：面板勾选即生效，随订阅地址即时更新。
+            "warm_next": s.warm_next,
             # 只读：面板据此在每个地址后面带上密码段，前端不允许写回
             "secret": s.secret,
             "epg_url": s.epg_url,
@@ -973,6 +975,23 @@ class State:
         self.settings.panel["hidden"] = value
         return value
 
+    def _refresh_warm_map(self) -> None:
+        """把「订阅顺序里下一个央视频台」同步给中转层（预热开关热切换用）。
+
+        正常路径在 ``_playlist`` 拼订阅时顺手刷新；面板勾选/取消预热时不等下次
+        拉订阅，这里按当前设置立刻重算一次。读本地结果文件，不发网络。
+        """
+        try:
+            result = load_result(self.settings) or {}
+            channels = _channels_from_result(result)
+            channels = _module_visible(_visible(channels, self.settings.hidden), self.settings)
+            channels = _kids_visible(channels, self.settings)
+            self.relay.set_neighbor_map(
+                warm_neighbors(channels) if self.settings.warm_next else {}
+            )
+        except Exception:  # noqa: BLE001 - 热切换失败不该拖垮保存接口
+            pass
+
     def apply_settings(self, values: dict) -> dict:
         """面板提交的设置：落盘 + 当场生效，不用重启容器。
 
@@ -1014,6 +1033,9 @@ class State:
                 relay_ysp=self.settings.ysp_relay,
                 ysp_ip_mode=self.settings.module_ip_mode("央视频"),
             )
+            if "warm_next" in clean:
+                # 勾上/取消立刻同步预热映射，不等下一次拉订阅
+                self._refresh_warm_map()
             if "epg_source" in clean:
                 # 换了节目单源就把旧的清掉，免得播放器拿到对不上的节目单
                 self.epg.source = self.settings.epg_source

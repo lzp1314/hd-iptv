@@ -261,6 +261,21 @@
             <span class="hint" id="flyLogoNote" hidden></span>
           </span>
         </label>
+
+        <label class="fly-logo-row" title="提前替下一个央视频台取好票和清单，换台更快；会增加上游请求">
+          <input id="setWarmNext" type="checkbox">
+          <span class="fly-logo-text">
+            <b>换台预热（仅央视频）</b>
+            <span class="hint">提前取好下一个央视频台的清单，换台少等约 1 秒</span>
+            <span class="hint fly-logo-detail" id="warmNextDetail" hidden>
+              只对订阅顺序里紧挨着的下一个央视频台生效：当前台稳定播 8 秒后才预热，
+              跨分组不预热。每次换台会多花 1 次换票 + 1 次清单请求，上游按地址限流时
+              这会更快撞上 403；换台没有明显黑屏就保持关闭。勾选/取消即时生效，订阅
+              地址下次刷新按新值走。
+            </span>
+            <span class="hint" id="warmNextNote" hidden></span>
+          </span>
+        </label>
       </aside>
     </div>
 

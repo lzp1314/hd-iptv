@@ -1,15 +1,25 @@
-"""央视频换票的地址族策略：auto 单族主用，固定单族时才在最后一轮换族兜底。
+"""央视频地址族策略与按族冷却（2026-12-16 实测重写）。
 
-2026-12-16 修正：auto 以前逐轮强钉 ``auto → ipv4 → ipv6``，每个台失败一次就
-换三张票、把两条出口一起撞进 403 惩罚期。现在 auto 的每一轮都走同一个 auto
-客户端（``net.HttpClient`` 内部有族记忆，只有真被拒时才换族试一次）；面板固定
-ipv4 / ipv6 时仍保留「前两轮本族，最后一轮换另一族」。
+现场实测（E1 探测：
+* 输出按单个地址记账：IPv4 与 IPv6 各算各的，一条被限另一条可能完全正常；
+* 清单 URL 与取票时的地址族绑定——拿 v6 的票去 v4 取清单仍然 403，
+  所以换族必须重换票（重新 play_info + 重新取清单），不能只换连接；
+* 惩罚期约 60~75 分钟，期间反复敲门可能续期。
+
+所以这里锁住：
+1. auto 默认先走 v4，被 403 就冷却这一族、换另一族用新票整轮重来；
+2. 两条族都在冷却 → 直接报冷却，不再发请求；
+3. 手动固定 ipv4 / ipv6 严格只走这一族，不偷偷换族；
+4. 冷却按 15→30→60 分钟升档，成功一次清零并记成 auto 首选族。
 
 不联网，全部 mock。
 """
 
 from __future__ import annotations
 
+import json
+import socket
+import time
 import unittest
 from unittest import mock
 
@@ -21,92 +31,180 @@ def _manifest() -> bytes:
     return b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.000,\nseg1.ts\n"
 
 
-class RoundModeTest(unittest.TestCase):
-    """轮换顺序：固定单族时本族先换票、最后才换族；auto 不逐轮换族。"""
+class _Fake:
+    """假客户端：按 ip_mode 决定走哪族；blocked 里的族一律 403。"""
 
-    def test_ipv6_tries_same_family_then_falls_back(self):
-        seq = [ysp._round_mode("ipv6", i) for i in range(4)]
-        self.assertEqual(seq, ["ipv6", "ipv6", "ipv4", "ipv4"])
+    blocked: set[str] = set()       # 清单接口 403 的族
+    api_blocked: set[str] = set()   # 取票接口 403 的族
+    seen: list[str] = []
 
-    def test_ipv4_tries_same_family_then_falls_back(self):
-        seq = [ysp._round_mode("ipv4", i) for i in range(3)]
-        self.assertEqual(seq, ["ipv4", "ipv4", "ipv6"])
+    def __init__(self, **kw):
+        self.ip_mode = kw.get("ip_mode", "auto")
 
-    def test_auto_gives_bottom_layer_first_chance(self):
-        self.assertEqual(ysp._round_mode("auto", 0), "auto")
+    def with_mode(self, mode: str) -> "_Fake":
+        return _Fake(ip_mode=mode)
 
-    def test_auto_does_not_rotate_families(self):
-        """auto 不再逐轮强钉 ipv4 / ipv6：换族交给 HttpClient 在真被拒时做一次。"""
-        seq = [ysp._round_mode("auto", i) for i in range(4)]
-        self.assertEqual(seq, ["auto", "auto", "auto", "auto"])
+    def _fam(self) -> str:
+        return "ipv6" if self.ip_mode == "ipv6" else "ipv4"
 
-
-class RotateTest(unittest.TestCase):
-    """端到端：清单 403 时真的换族重换票，而不是同族重试。"""
-
-    def _run(self, *, base: str, bad_rounds: int, attempts: int = 3):
-        calls: list[str] = []
-        state = {"round": 0}
-
-        def fake_play_info(cnlid, livepid, defn="fhd", client=None,
-                           force_ipv4=False, ip_mode="auto"):
-            state["round"] += 1
-            calls.append(ip_mode)
-            host = "bad-node.example" if state["round"] <= bad_rounds else "good-node.example"
-            return {"playurl": f"https://{host}/tok/cctv9.m3u8"}
-
-        class FakeClient:
-            def __init__(self, **kw):
-                self.ip_mode = kw.get("ip_mode", "auto")
-
-            def with_mode(self, mode):
-                return FakeClient(ip_mode=mode)
-
-            def get(self, url, **kw):
-                ok = "good-node" in url
-                return Response(
-                    url=url,
-                    status=200 if ok else 403,
-                    headers={"content-type": "application/vnd.apple.mpegurl"},
-                    body=_manifest() if ok else b"denied",
-                )
-
-        with mock.patch.object(ysp, "play_info", fake_play_info), \
-             mock.patch.object(ysp, "HttpClient", FakeClient), \
-             mock.patch.object(ysp, "pace", lambda *a, **k: None), \
-             mock.patch.object(ysp.time, "sleep", lambda *a, **k: None):
-            url, _info, first = ysp.resolve("2024078601", "600004078",
-                                           ip_mode=base, attempts=attempts)
-        return url, calls, first
-
-    def test_second_round_retries_same_family(self):
-        url, calls, _ = self._run(base="ipv6", bad_rounds=1)
-        self.assertIn("good-node", url)
-        self.assertEqual(calls, ["ipv6", "ipv6"], "第二次应仍在本族换一张新票")
-
-    def test_falls_back_to_other_family_after_two_failures(self):
-        url, calls, _ = self._run(base="ipv6", bad_rounds=2)
-        self.assertIn("good-node", url)
-        self.assertEqual(calls, ["ipv6", "ipv6", "ipv4"],
-                         "本族两张票都不行之后必须换族，否则永远是同一个坏节点")
-
-    def test_first_segment_follows_resolved_token(self):
-        url, _calls, first = self._run(base="ipv6", bad_rounds=0)
-        self.assertTrue(first.startswith("https://good-node.example/tok/"), first)
-
-    def test_auto_retries_with_same_auto_client(self):
-        """auto 第一轮失败后，第二轮仍在 auto 客户端上换一张新票，不强钉某一族。"""
-        url, calls, _ = self._run(base="auto", bad_rounds=1)
-        self.assertIn("good-node", url)
-        self.assertEqual(calls, ["auto", "auto"])
+    def get(self, url: str, **kw) -> Response:
+        fam = self._fam()
+        code = socket.AF_INET6 if fam == "ipv6" else socket.AF_INET
+        if url.startswith(ysp._INFO_URL):
+            _Fake.seen.append(f"info:{fam}")
+            if fam in _Fake.api_blocked:
+                return Response(url=url, status=403, body=b"", headers={}, family=code)
+            body = json.dumps({
+                "iretcode": 0,
+                "playurl": f"https://cdn.example/tok/cctv9.m3u8?fam={fam}",
+            }).encode()
+            return Response(url=url, status=200,
+                            headers={"content-type": "application/json"},
+                            body=body, family=code)
+        _Fake.seen.append(f"manifest:{fam}")
+        if fam in _Fake.blocked:
+            return Response(url=url, status=403, body=b"denied", headers={}, family=code)
+        return Response(url=url, status=200,
+                        headers={"content-type": "application/vnd.apple.mpegurl"},
+                        body=_manifest(), family=code)
 
 
-class YspClientModeTest(unittest.TestCase):
-    """面板设的地址族要真的作用到「取清单」这一步。
+class FamilyCooldownTest(unittest.TestCase):
+    def setUp(self):
+        ysp.reset_deny()
 
-    以前 ``Relay._ysp_client`` 写死 auto：选「仅 IPv4」只管住了换票，后台每 12 秒
-    取清单仍旧先试 IPv6 再回落。设置和实际行为不一致，出故障时连拿它排除都做不到。
-    """
+    def tearDown(self):
+        ysp.reset_deny()
+
+    def test_block_escalates_15_30_60_minutes(self):
+        for want in (900.0, 1800.0, 3600.0, 3600.0):
+            before = time.time()
+            ysp.note_family_blocked("ipv4")
+            remain = ysp._family_until["ipv4"] - before
+            self.assertGreaterEqual(remain, want - 2.0)
+            self.assertLessEqual(remain, want + 2.0)
+            self.assertTrue(ysp.family_blocked("ipv4"))
+
+    def test_success_clears_block_and_remembers_pref(self):
+        ysp.note_family_blocked("ipv4")
+        self.assertTrue(ysp.family_blocked("ipv4"))
+        ysp.note_family_ok("ipv4")
+        self.assertFalse(ysp.family_blocked("ipv4"))
+        self.assertNotIn("ipv4", ysp._family_trips)
+        self.assertEqual(ysp._pref_family, "ipv4")
+
+    def test_expired_cooldown_is_released(self):
+        ysp.note_family_blocked("ipv4")
+        ysp._family_until["ipv4"] = time.time() - 1.0
+        self.assertFalse(ysp.family_blocked("ipv4"))
+
+    def test_families_exhausted_only_when_both_blocked(self):
+        ysp.note_family_blocked("ipv4")
+        self.assertFalse(ysp.families_exhausted())
+        ysp.note_family_blocked("ipv6")
+        self.assertTrue(ysp.families_exhausted())
+        self.assertTrue(ysp.denied())
+
+
+class ResolveFamilyTest(unittest.TestCase):
+    def setUp(self):
+        ysp.reset_deny()
+        _Fake.blocked = set()
+        _Fake.api_blocked = set()
+        _Fake.seen = []
+        self._patches = [
+            mock.patch.object(ysp, "HttpClient", _Fake),
+            mock.patch.object(ysp, "pace", lambda *a, **k: None),
+            mock.patch.object(ysp.time, "sleep", lambda *a, **k: None),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self._patches):
+            p.stop()
+        ysp.reset_deny()
+
+    def _resolve(self, **kw):
+        return ysp.resolve("2024078601", "600004078", "fhd", **kw)
+
+    def test_auto_defaults_to_ipv4(self):
+        url, _info, first = self._resolve(ip_mode="auto", attempts=2)
+        self.assertIn("fam=ipv4", url)
+        self.assertTrue(first.startswith("https://cdn.example/tok/"))
+        self.assertEqual(_Fake.seen, ["info:ipv4", "manifest:ipv4"])
+        self.assertEqual(ysp._pref_family, "ipv4")
+
+    def test_auto_switches_family_with_fresh_ticket_when_v4_blocked(self):
+        _Fake.blocked = {"ipv4"}
+        url, _info, _first = self._resolve(ip_mode="auto", attempts=2)
+        self.assertIn("fam=ipv6", url)
+        self.assertEqual(
+            _Fake.seen,
+            ["info:ipv4", "manifest:ipv4", "info:ipv6", "manifest:ipv6"],
+            "换族必须重新取票：不能拿 v4 的票去 v6 取清单",
+        )
+        self.assertTrue(ysp.family_blocked("ipv4"))
+        self.assertEqual(ysp._pref_family, "ipv6")
+
+    def test_auto_switches_when_ticket_api_blocked(self):
+        """取票接口 403 也说明这一族被限：换另一族重取新票。"""
+        _Fake.api_blocked = {"ipv4"}
+        url, _info, _first = self._resolve(ip_mode="auto", attempts=2)
+        self.assertIn("fam=ipv6", url)
+        self.assertTrue(ysp.family_blocked("ipv4"))
+        self.assertEqual(_Fake.seen, ["info:ipv4", "info:ipv6", "manifest:ipv6"])
+
+    def test_auto_stops_when_both_families_blocked(self):
+        _Fake.blocked = {"ipv4", "ipv6"}
+        with self.assertRaises(ysp.YspError) as cm:
+            self._resolve(ip_mode="auto", attempts=3)
+        self.assertEqual(len(_Fake.seen), 4, "每条族只打一次取票 + 一次清单")
+        self.assertTrue(ysp.family_blocked("ipv4"))
+        self.assertTrue(ysp.family_blocked("ipv6"))
+        # 第二次解析：两条族都在冷却，一个请求都不该发
+        _Fake.seen = []
+        with self.assertRaises(ysp.YspError) as cm2:
+            self._resolve(ip_mode="auto", attempts=3)
+        self.assertEqual(_Fake.seen, [], "冷却期内不能再敲门，否则把惩罚期续长")
+        self.assertIn("冷却", str(cm2.exception))
+
+    def test_strict_ipv6_never_falls_back_to_ipv4(self):
+        _Fake.blocked = {"ipv6"}
+        with self.assertRaises(ysp.YspError):
+            self._resolve(ip_mode="ipv6", attempts=3)
+        self.assertEqual(_Fake.seen, ["info:ipv6", "manifest:ipv6"],
+                         "手动固定单族就该严格单族，不偷偷换族")
+        self.assertTrue(ysp.family_blocked("ipv6"))
+        self.assertNotIn("ipv4", _Fake.seen)
+
+    def test_strict_ipv4_ok_and_clears_old_cooldown(self):
+        ysp.note_family_blocked("ipv4")
+        # 模拟冷却到期
+        ysp._family_until["ipv4"] = time.time() - 1.0
+        url, _info, _first = self._resolve(ip_mode="ipv4", attempts=2)
+        self.assertIn("fam=ipv4", url)
+        self.assertFalse(ysp.family_blocked("ipv4"))
+        self.assertEqual(ysp._family_trips.get("ipv4"), None)
+
+    def test_preferred_family_first_after_switch(self):
+        """上次在 v6 上成功：下一次 auto 先走 v6，不再先撞被封的 v4。"""
+        ysp.note_family_blocked("ipv4")
+        ysp.note_family_ok("ipv6")
+        _Fake.blocked = set()
+        url, _info, _first = self._resolve(ip_mode="auto", attempts=2)
+        self.assertIn("fam=ipv6", url)
+        self.assertEqual(_Fake.seen, ["info:ipv6", "manifest:ipv6"])
+
+
+class RelayYspClientFamilyTest(unittest.TestCase):
+    """relay 取央视频清单用的族必须跟取票时那条一致（清单 URL 与取票族绑定）。"""
+
+    def setUp(self):
+        ysp.reset_deny()
+
+    def tearDown(self):
+        ysp.reset_deny()
 
     def _relay(self, **kw):
         from iptvhd.relay import Relay
@@ -117,23 +215,31 @@ class YspClientModeTest(unittest.TestCase):
             **kw,
         )
 
-    def test_initial_mode_is_used(self):
+    def test_strict_mode_is_used(self):
         relay = self._relay(ysp_ip_mode="ipv4")
         self.assertEqual(relay._ysp_client().ip_mode, "ipv4")
+
+    def test_auto_follows_resolve_preferred_family(self):
+        relay = self._relay(ysp_ip_mode="auto")
+        self.assertEqual(relay._ysp_client().ip_mode, "ipv4", "默认先 v4，与 resolve 一致")
+        ysp.note_family_blocked("ipv4")
+        ysp.note_family_ok("ipv6")
+        self.assertEqual(relay._ysp_client().ip_mode, "ipv6", "取票换到 v6 后取清单也要 v6")
+        self.assertIs(relay._ysp_client(), relay._ysp_client(), "同族复用同一客户端")
 
     def test_configure_switches_and_drops_cached_client(self):
         relay = self._relay(ysp_ip_mode="auto")
         before = relay._ysp_client()
         relay.configure(ysp_ip_mode="ipv6")
         after = relay._ysp_client()
-        self.assertIsNot(before, after, "换族必须换客户端，否则族记忆把新设置顶回去")
+        self.assertIsNot(before, after)
         self.assertEqual(after.ip_mode, "ipv6")
 
     def test_same_mode_keeps_client(self):
         relay = self._relay(ysp_ip_mode="ipv4")
         before = relay._ysp_client()
         relay.configure(ysp_ip_mode="ipv4")
-        self.assertIs(before, relay._ysp_client(), "没变就别重建，族记忆要留住")
+        self.assertIs(before, relay._ysp_client())
 
     def test_unknown_value_is_ignored(self):
         relay = self._relay(ysp_ip_mode="ipv4")

@@ -69,7 +69,7 @@ class YspDenyScheduleTest(unittest.TestCase):
         calls: list[str] = []
 
         def fake_play_info(cnlid, livepid, defn="fhd", client=None,
-                           force_ipv4=False, ip_mode="auto"):
+                           ip_mode="auto"):
             calls.append(ip_mode)
             raise ysp.YspRateLimited("接口限流（403）")
 
@@ -119,6 +119,23 @@ class WarmDefaultOffTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             s = Settings(root=Path("."), data={})
             self.assertFalse(s.warm_next)
+
+    def test_panel_wins_over_env_zero(self):
+        """面板勾选必须压过 compose 默认注入的 HDIPTV_WARM_NEXT=0。"""
+        with mock.patch.dict(os.environ, {"HDIPTV_WARM_NEXT": "0"}, clear=True):
+            s = Settings(root=Path("."), data={}, panel={"warm_next": True})
+            self.assertTrue(s.warm_next)
+
+    def test_panel_unchecked_overrides_env_one(self):
+        with mock.patch.dict(os.environ, {"HDIPTV_WARM_NEXT": "1"}, clear=True):
+            s = Settings(root=Path("."), data={}, panel={"warm_next": False})
+            self.assertFalse(s.warm_next)
+
+    def test_panel_value_is_coerced_to_bool(self):
+        from iptvhd.settings import coerce_panel
+
+        self.assertEqual(coerce_panel({"warm_next": "1"}), {"warm_next": True})
+        self.assertEqual(coerce_panel({"warm_next": False}), {"warm_next": False})
 
     def test_defaults_config_is_off(self):
         from iptvhd.settings import DEFAULTS_DIR

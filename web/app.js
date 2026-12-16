@@ -9,6 +9,10 @@ let settingsDirty = false;
 let flyLogoSaving = false;
 let flyLogoSavedAt = 0;
 const FLY_LOGO_GRACE = 6000;
+// 换台预热开关：同样勾一下就自己存，避免主轮询用旧值把勾抹掉
+let warmNextSaving = false;
+let warmNextSavedAt = 0;
+const WARM_NEXT_GRACE = 6000;
 // 最近一次 /api/status 原文：模块卡片渲染「更新中…」要读 update_module。
 let lastStatus = null;
 // 面板「更新此源」的前端观察器：轮询更新状态、显示进度与完成结果。
@@ -440,6 +444,11 @@ function fillSettings(s) {
   if ($("setFlyLogo") && !flyLogoSaving && Date.now() - flyLogoSavedAt > FLY_LOGO_GRACE) {
     $("setFlyLogo").checked = s.fly_logo === true;
   }
+  // 换台预热开关：勾选/取消即时保存。往返途中与刚存完的几秒内不按服务端旧值覆盖
+  if ($("setWarmNext") && !warmNextSaving && Date.now() - warmNextSavedAt > WARM_NEXT_GRACE) {
+    $("setWarmNext").checked = s.warm_next === true;
+    if ($("warmNextDetail")) $("warmNextDetail").hidden = !$("setWarmNext").checked;
+  }
   if ($("setInterval")) $("setInterval").value = s.interval_hours != null ? s.interval_hours : "";
   if ($("setTtl")) $("setTtl").value = s.playlist_ttl != null ? s.playlist_ttl : "";
   if ($("setCache")) $("setCache").value = s.cache_mb != null ? s.cache_mb : "";
@@ -737,6 +746,8 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
     logo_base: $("setLogoBase") ? $("setLogoBase").value.trim() : "",
     // 飞牛影视台标：勾了就把 tvg-logo 换成公网直链，默认关
     fly_logo: $("setFlyLogo") ? $("setFlyLogo").checked : false,
+    // 换台预热（仅央视频）：默认关，面板勾选即时保存
+    warm_next: $("setWarmNext") ? $("setWarmNext").checked : false,
     interval_hours: Number($("setInterval").value || 0),
     playlist_ttl: Number($("setTtl").value || 1),
     cache_mb: Number($("setCache").value || 96),
@@ -2101,6 +2112,45 @@ document.addEventListener("DOMContentLoaded", () => {
         say((on ? "没能打开：" : "没能关闭：") + (err && err.message ? err.message : err));
       } finally {
         flyLogoSaving = false;
+        box.disabled = false;
+      }
+    });
+  }
+  // 换台预热开关：和飞牛台标一样勾选即存，只提交这一项，不改别的表单控件。
+  // 改完服务端立刻重算「下一个央视频台」映射，订阅地址下次刷新即按新值走。
+  if ($("setWarmNext")) {
+    $("setWarmNext").addEventListener("change", async () => {
+      const box = $("setWarmNext");
+      const on = box.checked;
+      const note = $("warmNextNote");
+      const say = (text, cls) => {
+        if (!note) return;
+        note.hidden = false;
+        note.className = cls || "hint";
+        note.textContent = text;
+      };
+      if ($("warmNextDetail")) $("warmNextDetail").hidden = !on;
+      box.disabled = true;
+      warmNextSaving = true;
+      say("正在保存…");
+      try {
+        const r = await fetch("api/settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ warm_next: on }),
+        });
+        const d = await r.json();
+        if (d.error) throw new Error(d.error);
+        warmNextSavedAt = Date.now();
+        say(on ? "已开启：换到下一个央视频台会提前取好清单。"
+                : "已关闭：不再预热，节省上游请求。");
+      } catch (err) {
+        // 没存上就把勾恢复原样
+        box.checked = !on;
+        if ($("warmNextDetail")) $("warmNextDetail").hidden = !box.checked;
+        say((on ? "没能打开：" : "没能关闭：") + (err && err.message ? err.message : err));
+      } finally {
+        warmNextSaving = false;
         box.disabled = false;
       }
     });

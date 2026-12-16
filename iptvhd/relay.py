@@ -498,12 +498,15 @@ _FROZEN_AFTER = 10.0       # 分片序号这么久没往前滚，判定上游冻
 #   ——连续几次都追不到就冷却一分钟，回落到原来的清单刷新；
 # * 追片用的请求**只打一发**：不走镜像入口、不走重试。投机取巧的事不值得为它
 #   多打两个请求。
-_CHASE_REFRESH = 45.0   # 这么久没真正并进上游清单，就顺手排一次续票。
-                        # 注意这是「排续票」，**不是**「让路停追」——见 _CHASE_STOP。
-                        # 试过 80 秒，实测更差：票一老，追片的连接层开始零星 status 0
-                        # （一轮 150 秒 3 次失败、只追到 26 片），45 秒时零失败、42 片。
-_CHASE_STOP = 100.0     # 追片的硬停线：这么久没续上票才交还控制权。
-                        # 票约 110 秒过期，留 10 秒余量。
+_CHASE_REFRESH = 90.0   # 这么久没真正并进上游清单，就顺手排一次续票。
+                        # 2026-12-16 实测：出口配额是令牌桶，容量约 30 次、回血
+                        # 约 66 次/小时；打空后惩罚期 60~75 分钟。45 秒续一次是
+                        # 80 次/小时，入不敷出（现场连续看 42 分钟被限）；90 秒
+                        # 是 40 次/小时，低于回血，单地址可以一直看下去。
+                        # 票约 110 秒过期，90 秒续剩 20 秒余量。
+_CHASE_STOP = 130.0     # 追片的硬停线：这么久没续上票才交还控制权。
+                        # 必须大于 _CHASE_REFRESH（否则续票失败会立刻停追），
+                        # 也要大于票的 110 秒寿命，给续票失败留一点回旋。
                         #
                         # 以前硬停线就是 _CHASE_REFRESH（45 秒），实测有互锁：
                         # 续票那一枪失败 → _next_try 退避 → 窗口 at 不更新 →
@@ -1274,7 +1277,6 @@ class Relay:
         self._fetch_notes: dict[str, str] = {}
         # slug -> 上次为「连不上」换新票的时刻。换票是最贵的一步，必须节流。
         self._cold_reticket: dict[str, float] = {}
-        self._playlists: dict[str, tuple[float, str, int]] = {}  # 旧版缓存，保留给 stats 兼容
         self._flights: dict[str, threading.Lock] = {}         # slug -> 拉清单的去重锁
         # 分片窗口（按频道，不按对外地址）：同一个台无论是内网还是反代访问，
         # 都用同一份窗口，不会因为换了个域名访问就从头攒。
@@ -1835,8 +1837,6 @@ class Relay:
             self._retry_hits.pop(slug, None)
             self._blackout.pop(slug, None)
             self._refreshing.discard(slug)
-            for key in [k for k in self._playlists if k.endswith(f"|{slug}")]:
-                self._playlists.pop(key, None)
 
     def _force_reticket(self, slug: str) -> None:
         """把当前这张票彻底作废：下次取地址时一定向接口要一张新的。
@@ -1918,22 +1918,23 @@ class Relay:
             with self._lock:
                 self._stuck_streak.clear()
         if relay_ysp is not None and bool(relay_ysp) != self._relay_ysp:
-            # 这一项决定清单里写的是「本机转发」还是「上游直连」，已改写的清单
-            # 必须作废，否则播放器还会拿着旧写法播一整轮。
+            # 这一项决定清单里写的是「本机转发」还是「上游直连」，已生成的清单
+            # 必须作废（窗口与原文缓存清空），否则播放器还会拿着旧写法播一整轮。
             self._relay_ysp = bool(relay_ysp)
             with self._lock:
-                self._playlists.clear()
+                self._windows.clear()
+                self._raw.clear()
         if plain_http is not None:
-            # 只影响「下一次改写清单时写成什么 scheme」，缓存里的原文不用清；
-            # 但已改写好的清单（_playlists）是旧 scheme，要丢掉重写。
+            # 只影响「下一次改写清单时写成什么 scheme」，原文缓存不用清；
+            # 窗口是已按旧 scheme 改写好的分片地址，要丢掉重写。
             if bool(plain_http) != self._plain_http:
                 self._plain_http = bool(plain_http)
                 with self._lock:
-                    self._playlists.clear()
+                    self._windows.clear()
+                    self._raw.clear()
         if mode is not None and mode in ("direct", "proxy") and mode != self._mode:
             self._mode = mode
             with self._lock:
-                self._playlists.clear()
                 self._windows.clear()
                 self._raw.clear()
 
@@ -2112,18 +2113,25 @@ class Relay:
         }
 
     def _ysp_client(self) -> HttpClient:
-        """取央视频清单用的客户端：地址族跟面板设置一致，403 时自动换族再试。
+        """取央视频清单用的客户端：地址族与取票时那条一致。
 
-        ``auto`` 下由 HttpClient 自己挑族并记住哪条能通；面板上明确选了
-        仅 IPv4 / 仅 IPv6 时就用那一族，被拒时才让客户端换族兜底。
+        2026-12-16 实测：清单 URL 与取票时的出口族绑定——拿 v4 的票经系统默认
+        （v6）的出口去取清单仍然 403。所以 auto 模式下不能交给系统每次挑族，
+        要跟 ``ysp.resolve`` 刚记下的「最近成功的族」（``ysp.preferred_family``）；
+        面板固定 ipv4 / ipv6 时就用那一族。
         """
+        wanted = self._ysp_ip_mode
+        if wanted == "auto":
+            from . import ysp
+
+            wanted = ysp.preferred_family()
         client = self._ysp_http
-        if client is None or client.ip_mode != self._ysp_ip_mode:
+        if client is None or client.ip_mode != wanted:
             client = HttpClient(
                 user_agent="qqlive",
                 timeout=self._timeout,
                 retries=1,
-                ip_mode=self._ysp_ip_mode,
+                ip_mode=wanted,
             )
             self._ysp_http = client
         return client

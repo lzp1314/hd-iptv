@@ -22,7 +22,7 @@ PANEL_FILE = "panel.json"
 # 允许面板修改的数值项及其取值范围，越界一律夹回区间内
 PANEL_BOUNDS = {
     "interval_hours": (0.0, 168.0),
-    "playlist_ttl": (1.0, 15.0),
+    "playlist_ttl": (1.0, 60.0),
     "cache_mb": (0.0, 4096.0),
 }
 
@@ -321,6 +321,10 @@ def coerce_panel(raw: dict) -> dict:
             # 飞牛影视的台标开关。它的服务端拉图标、且不接私网地址，
             # 局域网订阅写本机 /logo 就全是灰块。开了之后把 tvg-logo 换成
             # 已验证的公网图床直链。默认关：其他播放器用本机图更稳。
+            out[key] = as_bool(value)
+        elif key == "warm_next":
+            # 换台预热（只对央视频源生效）：提前取下一个台的票和清单。默认关，
+            # 每次预热约多花 1 票 + 1 次清单，出口吃紧时会更快撞限流。
             out[key] = as_bool(value)
         elif key == "migu_enabled":
             out[key] = as_bool(value)
@@ -757,17 +761,22 @@ class Settings:
 
     @property
     def warm_next(self) -> bool:
-        """换台时是否预热「下一个央视频台」（默认关）。
+        """换台时是否预热「下一个央视频台」（默认关，只对央视频源生效）。
 
         换到一个没人看过的台，第一份清单要现换票再取，两个串行往返加上播放器
         取首片、初始化解码器，就是换台那 1 秒。提前替下一个台把票据和清单取好，
         换过去时第一份清单直接命中缓存，省掉服务端那两个往返。
 
         代价是多花出口配额：每次成功换台约多 1 张票 + 1 次清单。出口本来就吃紧
-        （经常看到「按 IP 限流」）时这笔开销会放大惩罚期，所以 2026-12-16 起
-        默认关；想要换台快一点可显式打开（HDIPTV_WARM_NEXT=1 或 warm_next=true）。
-        HDIPTV_WARM_NEXT 优先，其次 [relay] warm_next，默认关。
+        （按地址限流）时这笔开销会放大，所以 2026-12-16 起默认关。开关在面板
+        「订阅地址 · 飞牛影视台标」下方，勾选即时生效并随订阅地址即时更新。
+
+        优先级：面板 > HDIPTV_WARM_NEXT > [relay] warm_next > 默认关。
+        面板排最前，否则 compose 默认注入的 HDIPTV_WARM_NEXT=0 会把面板的勾废掉。
         """
+        panel = self.panel_get("warm_next")
+        if panel is not None:
+            return as_bool(panel)
         raw = os.environ.get("HDIPTV_WARM_NEXT")
         if raw is not None and str(raw).strip():
             return as_bool(raw)

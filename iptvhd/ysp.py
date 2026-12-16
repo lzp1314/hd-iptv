@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import struct
 import threading
 import time
@@ -189,10 +190,84 @@ _deny_trips = 0
 _DENY_WEIGHT = {"api": 3, "manifest": 0}
 _DENY_POINTS = _DENY_STREAK * 3
 
+# ---- 按地址族的出口冷却（2026-12-16 实测）--------------------------------
+# 上游按「单个出口地址」记账：实测 IPv4 与 IPv6 各算各的，一条被限另一条
+# 可能完全正常。配额是令牌桶：容量约 30 次、回血约 66 次/小时；打空后进入
+# 惩罚期约 60~75 分钟，期间清单一律 403。
+#
+# 惩罚期内反复去敲很可能把罚期续长（每 2 分钟探一次那次拖到 3 小时+，每 15
+# 分钟探一次仍按时恢复），所以这里按族记冷却：
+#   - 被封的族在冷却期内不再发请求（resolve 直接跳过它）；
+#   - 到期后放行一次当探测，成功就清零（note_family_ok），再 403 则升档；
+#   - auto 模式下一条族冷却了就换另一条族用新票重来（见 resolve）。
+# 清单 URL 与取票时的地址族绑定：拿着同族被封时取的票去另一族取清单仍然
+# 403，所以换族必须整轮重来（重新 play_info + 清单），不能只换连接。
+_FAMILY_SCHEDULE = (900.0, 1800.0, 3600.0)   # 15 / 30 / 60 分钟
+_AUTO_ORDER = ("ipv4", "ipv6")               # auto 的默认顺序：v4 更通用
+_family_until: dict[str, float] = {}
+_family_trips: dict[str, int] = {}
+_pref_family = ""                            # 最近一次成功的族，auto 优先用它
+
+
+def _family_name(resp_or_family) -> str:
+    """从 Response.family（socket.AF_*）或族名换成 ``ipv4``/``ipv6``，认不出给空串。"""
+    fam = getattr(resp_or_family, "family", resp_or_family)
+    if fam == socket.AF_INET:
+        return "ipv4"
+    if fam == socket.AF_INET6:
+        return "ipv6"
+    return ""
+
+
+def family_blocked(family: str) -> bool:
+    """这一族是否还在 403 惩罚冷却期内。到期自动放行（下一次请求就是探测）。"""
+    if family not in _AUTO_ORDER:
+        return False
+    until = _family_until.get(family, 0.0)
+    if not until:
+        return False
+    if time.time() < until:
+        return True
+    _family_until.pop(family, None)
+    return False
+
+
+def family_wait(family: str) -> int:
+    """这一族还剩多少秒冷却；没冷却返回 0。"""
+    until = _family_until.get(family, 0.0)
+    return max(0, int(until - time.time() + 0.999)) if until else 0
+
+
+def note_family_blocked(family: str) -> None:
+    """这一族被 403 拒了：按阶梯（15→30→60 分钟）进冷却。"""
+    if family not in _AUTO_ORDER:
+        return
+    with _deny_lock:
+        trips = _family_trips.get(family, 0) + 1
+        _family_trips[family] = trips
+        delay = _FAMILY_SCHEDULE[min(trips - 1, len(_FAMILY_SCHEDULE) - 1)]
+        _family_until[family] = time.time() + delay
+
+
+def note_family_ok(family: str) -> None:
+    """这一族通了：清掉冷却与连续被封次数，并记成 auto 的首选族。"""
+    global _pref_family
+    if family not in _AUTO_ORDER:
+        return
+    with _deny_lock:
+        _family_until.pop(family, None)
+        _family_trips.pop(family, None)
+        _pref_family = family
+
+
+def families_exhausted() -> bool:
+    """两条地址族是否都在惩罚冷却中（auto 已经无族可用）。"""
+    return all(family_blocked(f) for f in _AUTO_ORDER)
+
 
 def denied() -> bool:
     """出口是否正处于限流冷却中。"""
-    return time.time() < _deny_until
+    return time.time() < _deny_until or families_exhausted()
 
 
 def note_denied(kind: str = "api") -> None:
@@ -222,12 +297,15 @@ def note_ok() -> None:
 
 
 def reset_deny() -> None:
-    """测试用：清掉熔断状态。"""
-    global _deny_streak, _deny_until, _deny_trips
+    """测试用：清掉熔断、按族冷却与首选族状态。"""
+    global _deny_streak, _deny_until, _deny_trips, _pref_family
     with _deny_lock:
         _deny_streak = 0
         _deny_until = 0.0
         _deny_trips = 0
+        _family_until.clear()
+        _family_trips.clear()
+        _pref_family = ""
 
 
 def pace(min_gap: float = 0.3) -> None:
@@ -272,12 +350,16 @@ class YspTransient(YspError):
 
 
 class YspRateLimited(YspError):
-    """取票接口本身 403/429：出口被限流。
+    """出口被限流（取票或清单 403/429）。
 
-    HttpClient 的 auto 模式在拿到 403/429 时已经换另一族试过一次，结果仍是
-    拒绝——这时再换轮次重换票只是陪跑，还会把出口惩罚期续长。resolve 收到
-    它直接停手，交给 ``note_denied`` 的冷却阶梯。
+    ``family`` 是这次请求实际走的地址族（``ipv4``/``ipv6``/空串）：resolve
+    据此把被拒的那一族记进冷却，换另一族用新票重来；手动固定单族时直接停手，
+    冷却期内不再发请求。
     """
+
+    def __init__(self, message: str, family: str = "") -> None:
+        super().__init__(message)
+        self.family = family
 
 
 # --------------------------------------------------------------------------- #
@@ -398,13 +480,11 @@ def play_info(
     livepid: str,
     defn: str = "fhd",
     client: HttpClient | None = None,
-    force_ipv4: bool = False,
     ip_mode: str = "auto",
 ) -> dict:
     """换取频道播放信息，原样返回接口的 JSON。
 
-    ``ip_mode`` 是地址族三态 auto/ipv4/ipv6；``force_ipv4`` 是旧接口，
-    True 等价于 ip_mode="ipv4"。都只作用于本次自建的客户端。
+    ``ip_mode`` 是地址族三态 auto/ipv4/ipv6，只作用于本次自建的客户端。
     """
     if denied():
         wait = max(1, int(_deny_until - time.time() + 0.999))
@@ -426,13 +506,14 @@ def play_info(
     })
 
     client = client or HttpClient(
-        user_agent=UA, timeout=10, retries=2, force_ipv4=force_ipv4, ip_mode=ip_mode
+        user_agent=UA, timeout=10, retries=2, ip_mode=ip_mode
     )
     pace()
     resp = client.get(_INFO_URL + "?" + query, headers={"Accept": "application/json"})
     if resp.status in (403, 429):
         note_denied()
-        raise YspRateLimited(f"接口限流（{resp.status or resp.error}）")
+        raise YspRateLimited(f"接口限流（{resp.status or resp.error}）",
+                             family=_family_name(resp))
     if _usable(resp):
         note_ok()
     if not _usable(resp):
@@ -508,25 +589,48 @@ def _segment_seconds(text: str) -> float:
 def parse_segments(text: str) -> list[str]:
     return [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
 
+def _families_for(base_mode: str) -> list[str]:
+    """这次 resolve 可按顺序尝试的地址族。
 
-def _round_mode(base: str, round_no: int) -> str:
-    """第 ``round_no`` 轮该用哪个地址族。
-
-    **单族主用，不再逐轮轮换 auto → ipv4 → ipv6。** 节点分配本来就是随机的，
-    跟取票时的出口族没有绑定关系；逐轮强钉另一个族，等于每失败一轮就换族
-    再换一张新票——两条出口一起撞 403、一起进惩罚期，反而更难恢复。auto 的
-    每一轮都交给同一个 auto 客户端：它内部有族记忆（``net.HttpClient``），只有
-    真被拒（403/429/5xx/超时）才换另一族试一次，换过之后记住能通的族，不会
-    每轮都先撞一遍 403。
-
-    面板把地址族固定在 ipv4 / ipv6 时保留原顺序：前两轮本族，最后一轮才换
-    另一族兜底（强制单族时 HttpClient 内部同样会在 403 后换族救一次）。
+    - 面板固定 ipv4 / ipv6：**严格只走这一族**（在冷却中就直接报冷却，不偷换）；
+    - auto：上次成功的族优先，其余按 v4→v6；跳过还在冷却的族。
     """
-    if base == "ipv4":
-        return ("ipv4", "ipv4", "ipv6")[min(max(round_no, 0), 2)]
-    if base == "ipv6":
-        return ("ipv6", "ipv6", "ipv4")[min(max(round_no, 0), 2)]
-    return "auto"
+    if base_mode in _AUTO_ORDER:
+        return [] if family_blocked(base_mode) else [base_mode]
+    order = list(_AUTO_ORDER)
+    if _pref_family in order:
+        order.remove(_pref_family)
+        order.insert(0, _pref_family)
+    return [f for f in order if not family_blocked(f)]
+
+
+def preferred_family() -> str:
+    """auto 模式下 relay 取清单该走的族：与 resolve 刚选的那条保持一致。
+
+    清单 URL 与取票时的出口族绑定（实测），所以 relay 用 HttpClient（auto 交给
+    系统挑族）去取央视频清单时，必须用同一条族；否则取票走 v4、系统默认走 v6，
+    清单就 403。最近成功的族优先，全部冷却时退回默认第一族（反正请求会被拒）。
+    """
+    fams = _families_for("auto")
+    if fams:
+        return fams[0]
+    return _pref_family if _pref_family in _AUTO_ORDER else _AUTO_ORDER[0]
+
+
+def _cooling_message(base_mode: str) -> str:
+    """可用族都在冷却时给一句能看懂的提示（带大约还要等几分钟）。"""
+    if base_mode in _AUTO_ORDER:
+        mins = max(1, (family_wait(base_mode) + 59) // 60)
+        return f"列表 403：{base_mode.upper()} 出口限流冷却中，约 {mins} 分钟后自动重试"
+    waits = [family_wait(f) for f in _AUTO_ORDER if family_wait(f) > 0]
+    wait = min(waits) if waits else 0
+    mins = max(1, (wait + 59) // 60)
+    return f"列表 403：出口地址均在限流冷却中，约 {mins} 分钟后自动重试"
+
+
+def _is_network_error(msg: str) -> bool:
+    """连不上/超时这类「换条路可能就好」的失败（区别于上游明确给的业务错误）。"""
+    return any(k in msg for k in ("接口无响应", "超时", "timed out", "Errno", "解析失败"))
 
 
 def resolve(
@@ -538,76 +642,88 @@ def resolve(
     attempts: int = 3,
     pause: float = 1.2,
     meta: dict | None = None,
-    force_ipv4: bool = False,
     ip_mode: str = "auto",
 ) -> tuple[str, dict, str]:
     """换一个当前确实能取到列表的地址，返回 (地址, 播放信息, 首个分片地址)。
 
-    边缘节点是随机分配的，个别节点会直接 403 —— 换个请求参数重来往往就好了。
-    所以这里把「换地址 + 立刻验证」做成循环，把概率问题收敛在解析阶段，
-    下游拿到的就是能用的地址。
-
-    ``verify_segment`` 打开时连分片也取一小段（更严格，但请求量翻倍，
-    批量跑时容易触发限流，默认只验证播放列表）。
-
-    传 ``meta`` 字典可以把顺手读到的清单信息带出来（分片时长等），
-    用来从分片大小推算真实码率，不必为它多发一次请求。
+    地址族策略（2026-12-16 实测重写）：
+    - **取票与取清单必须用同一条出口族。** 清单 URL 与取票时的族绑定：拿着这
+      条族被封时取的票去另一条族取清单仍然 403；所以「换族」= 换客户端 +
+      重新 play_info + 重新取清单，整轮重来。
+    - 清单或取票 403/429 说明这条族被限：记进按族冷却（15→30→60 分钟），
+      冷却期内不再向它发请求（惩罚期内反复敲门会把罚期续长）。
+    - auto：一条族被拒就换另一条没冷却的族（新票）；两条都冷却就停手。
+    - 手动固定 ipv4 / ipv6：严格只走这一族，不偷偷换族；冷却中直接报冷却。
+    - 非 403 的临时失败（iretcode=8、节点抖动、空清单）同族重试；连不上/超时
+      在 auto 下换另一族试试。
+    - ``verify_segment`` 打开时连分片也取一小段（更严格，但请求量翻倍，
+      批量跑时容易触发限流，默认只验证播放列表）。
+    - 传 ``meta`` 字典可以把顺手读到的清单信息带出来（分片时长等）。
     """
-    # auto 一律交给底层自己挑（它有家族记忆和降级），**不再主动轮换两条出口**。
-    #
-    # 曾经试过「v6/v4 交替，把请求分摊到两个 IP」，理由是上游按 IP 计数。
-    # 现场实测推翻了这条理由：v4 看十几分钟被限、切 v6 又十几分钟被限，两条
-    # 都被记账。我们的 guid 是每次 ``os.urandom(16)`` 现生成的（见 make_ckey），
-    # 不是固定设备指纹——所以被记账的是**出口地址上的请求速率**，换族只是在
-    # 另一条链路上重新开始计数。交替不但没减负，还把「一条被限、另一条还干净」
-    # 这层容错拆掉了，两条一起进惩罚期，恢复反而更慢。
-    #
-    # 所以回到「单族主用」（见 _round_mode）：auto 的每一轮都用同一个 auto 客户端，
-    # 换族只在它真被拒（403/429/5xx/超时）时发生一次，属于兜底，不是常态分配。
-    base_mode = "ipv4" if force_ipv4 else ip_mode
+    base_mode = ip_mode if ip_mode in ("auto", "ipv4", "ipv6") else "auto"
     shared = client or HttpClient(
-        user_agent=UA, timeout=10, retries=2, force_ipv4=force_ipv4, ip_mode=base_mode
+        user_agent=UA, timeout=10, retries=2,
+        ip_mode="auto" if base_mode == "auto" else base_mode,
     )
-    def _fetch_info(client, mode: str) -> dict:
-        """要一次播放信息；遇到 iretcode=8 原地多问一次。
+    managed = isinstance(shared, HttpClient)
 
-        为什么单独提出来：``YspTransient`` 的意思是「这一秒没信号」，不是
-        「这条路不行」。等 1.2 秒再换地址族，等于在空档结束后才回来问，白等；
-        原地立刻再问一次，实测多半就恢复。
-        """
+    def _fetch_info(use_client, mode_arg: str) -> dict:
+        """要一次播放信息；遇到 iretcode=8 原地多问一次（空档只有一两秒，换族白等）。"""
         try:
-            return play_info(
-                cnlid, livepid, defn, client, force_ipv4=force_ipv4, ip_mode=mode
-            )
+            return play_info(cnlid, livepid, defn, use_client, ip_mode=mode_arg)
         except YspTransient:
-            return play_info(
-                cnlid, livepid, defn, client, force_ipv4=force_ipv4, ip_mode=mode
-            )
+            return play_info(cnlid, livepid, defn, use_client, ip_mode=mode_arg)
 
+    rounds = max(1, attempts)
     last = "获取播放信息失败"
-    for round_no in range(max(1, attempts)):
-        mode = _round_mode(base_mode, round_no)
+    mode = base_mode
+    want_switch = False
+    for round_no in range(rounds):
+        if managed:
+            fams = _families_for(base_mode)
+            if not fams:
+                last = _cooling_message(base_mode)
+                break
+            if round_no == 0:
+                mode = fams[0]
+            elif want_switch or mode not in fams:
+                others = [f for f in fams if f != mode]
+                mode = others[0] if others else fams[0]
+        want_switch = False
         # 换族就必须换客户端：地址族在 HttpClient 创建时定死，复用同一个等于白换。
         # 自定义客户端（测试替身、别人传进来的特殊实现）不换：我们不知道它内部
         # 怎么选路，硬塞一个裸 HttpClient 反而会绕过它自己的行为。
-        use_client = shared
-        if mode != base_mode and isinstance(shared, HttpClient):
-            use_client = shared.with_mode(mode)
+        if managed:
+            use_client = shared if mode == base_mode else shared.with_mode(mode)
+            mode_arg = mode
+        else:
+            use_client = shared
+            mode_arg = base_mode
         try:
-            info = _fetch_info(use_client, mode)
+            info = _fetch_info(use_client, mode_arg)
         except YspUnavailable:
             raise
         except YspRateLimited as exc:
-            # 取票接口 403/429：HttpClient 内部已经换族试过，再换轮次重换票只是
-            # 陪跑，还会把出口的惩罚期续长。停手，交给冷却阶梯。
+            # 取票接口 403/429：判断是哪条族被限（真实响应带 family），记冷却。
             last = str(exc)
+            fam = getattr(exc, "family", "") or (mode if managed and mode in _AUTO_ORDER else "")
+            if managed and fam:
+                note_family_blocked(fam)
+                want_switch = base_mode == "auto"
+                if base_mode == "auto" and _families_for(base_mode) and round_no + 1 < rounds:
+                    time.sleep(min(pause, 0.4))
+                    continue
+                if base_mode in _AUTO_ORDER:
+                    last = _cooling_message(base_mode)
+                    break
             break
         except YspError as exc:
             last = str(exc)
             if "限流" in last:
-                # 出口已经进冷却，重试只是陪跑，立即交给上层跳过
                 break
-            time.sleep(pause)
+            if managed and base_mode == "auto" and _is_network_error(last):
+                want_switch = True
+            time.sleep(min(pause, 0.4) if want_switch else pause)
             continue
 
         urls = play_urls(info)
@@ -616,23 +732,36 @@ def resolve(
             time.sleep(pause)
             continue
 
+        blocked_family = ""
+        net_fail = False
         for url in urls:
             pace()
             resp = use_client.get(
                 url, limit=131072, headers=HLS_HEADERS,
                 deadline=time.monotonic() + MANIFEST_TIMEOUT,
             )
+            fam = ""
+            if managed:
+                fam = _family_name(resp) or (mode if mode in _AUTO_ORDER else "")
             if resp.status in (403, 429):
-                note_denied("manifest")
-            elif resp.status == 200:
+                last = f"列表 {resp.status}"
+                if fam and not blocked_family:
+                    blocked_family = fam
+                continue
+            if resp.status == 200:
                 note_ok()
             if not _usable(resp) or not resp.body.lstrip().startswith(b"#EXTM3U"):
                 last = f"列表 {resp.status or resp.error or '非播放列表'}"
+                if resp.status == 0 or resp.error:
+                    net_fail = True
                 continue
             segs = parse_segments(resp.text)
             if not segs:
                 last = "列表为空"
                 continue
+            # 这一族真的通了：清冷却/连拒计数，记成 auto 的首选族
+            if fam:
+                note_family_ok(fam)
             first = seg_url(url, segs[0])
             if meta is not None:
                 meta["segment_seconds"] = _segment_seconds(resp.text)
@@ -655,10 +784,18 @@ def resolve(
                     meta["ttfb_ms"] = probe.ttfb_ms
             return url, info, first
 
-        if round_no + 1 < attempts:
-            # 下一轮换的是**另一条出口链路上的另一个节点**，不是在原地继续敲
-            # 同一个被拒的节点，所以不再需要「越等越久」的惩罚性等待——那样
-            # 只会让换台多等 3~9 秒。留一点间隔让节拍器收尾即可。
+        if blocked_family:
+            # 新鲜票取清单仍然 403：这条族被限，记冷却；auto 换另一条族整轮重来。
+            note_family_blocked(blocked_family)
+            want_switch = base_mode == "auto"
+        elif net_fail and managed and base_mode == "auto":
+            # 连不上/超时：不记冷却（可能只是这一下抖动），但先试另一条族
+            want_switch = True
+
+        if round_no + 1 < rounds:
+            # 不再「越等越久」：换族/换节点立刻重来，区间只留节拍器收尾的时间。
             time.sleep(min(pause, 0.4))
 
+    if managed and base_mode in _AUTO_ORDER and family_blocked(base_mode):
+        last = _cooling_message(base_mode)
     raise YspError(last)

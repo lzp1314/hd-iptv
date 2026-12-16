@@ -15,6 +15,7 @@ import re
 import time
 import unittest
 
+from iptvhd import relay as relay_mod
 from iptvhd.relay import Relay, _Window
 
 TOKEN = "https://hlsliveali-cdn.ysp.cctv.cn/TOKEN"
@@ -201,7 +202,7 @@ class ChaseOwns(unittest.TestCase):
         """太久没真正见过上游清单：让路刷一次续票（票约 110 秒过期）。"""
         relay = _relay()
         w = _attach(relay)
-        w.fed_at = time.time() - 100.0
+        w.fed_at = time.time() - (relay_mod._CHASE_STOP + 5.0)
         self.assertFalse(relay._chase_owns("cctv6", w, time.time()))
 
     def test_never_chases_non_ysp(self) -> None:
@@ -293,12 +294,12 @@ class RenewWhileChasing(unittest.TestCase):
 
     def test_hands_back_near_ticket_expiry(self) -> None:
         relay = _relay()
-        w = _attach(relay, age=105.0)
+        w = _attach(relay, age=relay_mod._CHASE_STOP + 5.0)
         self.assertFalse(relay._chase_owns("cctv6", w, time.time()))
 
     def test_sweep_renews_without_stopping_chase(self) -> None:
         relay = _relay()
-        _attach(relay, age=50.0)
+        _attach(relay, age=relay_mod._CHASE_REFRESH + 5.0)
         _arm(relay)
         relay._sweep()
         self.assertEqual(relay.chase_requested, ["cctv6"], "追片不能停")
@@ -308,7 +309,7 @@ class RenewWhileChasing(unittest.TestCase):
     def test_renew_is_throttled(self) -> None:
         """续票是并行的了，得节流：10 秒内不重复排，不然每秒一枪。"""
         relay = _relay()
-        _attach(relay, age=50.0)
+        _attach(relay, age=relay_mod._CHASE_REFRESH + 5.0)
         _arm(relay)
         relay._sweep()
         first = len([u for u in relay.fetched if u.endswith(".m3u8")])

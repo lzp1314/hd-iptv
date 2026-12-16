@@ -299,21 +299,15 @@ class HttpClient:
         timeout: float = 8.0,
         retries: int = 1,
         proxy: str = "",
-        force_ipv4: bool = False,
         ip_mode: str = "auto",
     ) -> None:
         self.user_agent = user_agent or DEFAULT_UA
         self.timeout = timeout
         self.retries = max(1, retries)
         self.proxy = proxy
-        # force_ipv4 是旧接口，保留向后兼容：True 等价于 ip_mode="ipv4"。
-        # 新代码一律用 ip_mode。三态默认 auto —— 老行为、老用户完全不变。
+        # 地址族三态 auto/ipv4/ipv6（统一入口，旧的 force_ipv4 已并入 ip_mode）。
         mode = str(ip_mode or "auto").strip().lower()
-        if force_ipv4:
-            mode = "ipv4"
         self.ip_mode = mode if mode in self.IP_MODES else "auto"
-        # 兼容旧读取点（tests / 老代码读 client.force_ipv4）
-        self.force_ipv4 = self.ip_mode == "ipv4"
         self._ssl = ssl.create_default_context()
         self._ssl.check_hostname = False
         self._ssl.verify_mode = ssl.CERT_NONE
@@ -321,8 +315,8 @@ class HttpClient:
     def with_mode(self, mode: str) -> "HttpClient":
         """同配置、换个地址族的新客户端。
 
-        地址族在 ``__init__`` 里定死，想换族只能另建一个。央视频按换票时的
-        出口地址族分配 CDN 节点，遇到坏节点时必须换族重来（见 ``ysp._round_mode``），
+        地址族在 ``__init__`` 里定死，想换族只能另建一个。央视频的清单地址与
+        取票时的地址族绑定，换族必须换客户端并重新取票（见 ``ysp.resolve``），
         所以需要这个「只换族、其余设置照抄」的入口。
         """
         return HttpClient(

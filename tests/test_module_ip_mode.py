@@ -105,11 +105,6 @@ class ClientModeTest(unittest.TestCase):
     def test_invalid_mode_falls_back(self):
         self.assertEqual(HttpClient(ip_mode="weird").ip_mode, "auto")
 
-    def test_force_ipv4_compat(self):
-        c = HttpClient(force_ipv4=True)
-        self.assertEqual(c.ip_mode, "ipv4")
-        self.assertTrue(c.force_ipv4)
-
     def _parts(self):
         return urlsplit("https://bkliveinfo.ysp.cctv.cn/x")
 
