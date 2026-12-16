@@ -199,6 +199,9 @@ class WarmEndpointTest(unittest.TestCase):
         )
         os.environ.pop("HDIPTV_SECRET", None)
         self.addCleanup(os.environ.pop, "HDIPTV_SECRET", None)
+        # 2026-12-16 起换台预热默认关；这组用例验证「打开预热时 /warm/ 的行为」。
+        os.environ["HDIPTV_WARM_NEXT"] = "1"
+        self.addCleanup(os.environ.pop, "HDIPTV_WARM_NEXT", None)
         self.state = State(load_settings(root))
         self.slugs = [row[0] for row in ysp.CHANNELS[:8]]
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))

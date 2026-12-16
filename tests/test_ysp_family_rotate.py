@@ -1,15 +1,9 @@
-"""央视频换票的地址族轮换：清单取不到时必须换一条链路重换票。
+"""央视频换票的地址族策略：auto 单族主用，固定单族时才在最后一轮换族兜底。
 
-背景（2026-11-26 实测修正）：CDN 节点**不是**按取票时的出口族分配的——用 IPv4
-取票分到过 hlsliveali，用 IPv6 取票拿到过 dtocnc，分配是随机的。所以这里验证的
-不是「族 → 节点」的对应关系，而是一条更朴素的性质：
-
-    某条地址族在 NAS 这条线路上取不到东西时（超时 / 403 / 清单读一半断），
-    同族重来多少次都是同样结果，唯一出路是换另一族重取一张票。
-
-历史 bug：``("auto", "ipv6", "ipv6", "ipv4")`` 四级台阶配 ``attempts=3``，
-后两轮重复同一族，IPv4 永远轮不到。面板选「自适应」时一旦 IPv6 不通就必然全灭，
-选「仅 IPv4」反而能用。
+2026-12-16 修正：auto 以前逐轮强钉 ``auto → ipv4 → ipv6``，每个台失败一次就
+换三张票、把两条出口一起撞进 403 惩罚期。现在 auto 的每一轮都走同一个 auto
+客户端（``net.HttpClient`` 内部有族记忆，只有真被拒时才换族试一次）；面板固定
+ipv4 / ipv6 时仍保留「前两轮本族，最后一轮换另一族」。
 
 不联网，全部 mock。
 """
@@ -28,7 +22,7 @@ def _manifest() -> bytes:
 
 
 class RoundModeTest(unittest.TestCase):
-    """轮换顺序：本族先换两张票，再换族；auto 必须在 attempts 内摸到两族。"""
+    """轮换顺序：固定单族时本族先换票、最后才换族；auto 不逐轮换族。"""
 
     def test_ipv6_tries_same_family_then_falls_back(self):
         seq = [ysp._round_mode("ipv6", i) for i in range(4)]
@@ -41,20 +35,10 @@ class RoundModeTest(unittest.TestCase):
     def test_auto_gives_bottom_layer_first_chance(self):
         self.assertEqual(ysp._round_mode("auto", 0), "auto")
 
-    def test_auto_reaches_ipv4_within_three_attempts(self):
-        """auto 的三轮必须覆盖到 IPv4。
-
-        线上调用是 ``attempts=3``（service._ysp_resolver），所以「第 4 轮才换族」
-        等于永远不换。这条断言就是那个 bug 的围栏。
-        """
-        seq = [ysp._round_mode("auto", i) for i in range(3)]
-        self.assertEqual(seq, ["auto", "ipv4", "ipv6"])
-        self.assertIn("ipv4", seq)
-        self.assertIn("ipv6", seq)
-
-    def test_auto_does_not_repeat_a_family(self):
-        seq = [ysp._round_mode("auto", i) for i in range(3)]
-        self.assertEqual(len(set(seq[1:])), 2, "后两轮不该是同一个族")
+    def test_auto_does_not_rotate_families(self):
+        """auto 不再逐轮强钉 ipv4 / ipv6：换族交给 HttpClient 在真被拒时做一次。"""
+        seq = [ysp._round_mode("auto", i) for i in range(4)]
+        self.assertEqual(seq, ["auto", "auto", "auto", "auto"])
 
 
 class RotateTest(unittest.TestCase):
@@ -110,11 +94,11 @@ class RotateTest(unittest.TestCase):
         url, _calls, first = self._run(base="ipv6", bad_rounds=0)
         self.assertTrue(first.startswith("https://good-node.example/tok/"), first)
 
-    def test_auto_falls_to_ipv4_on_second_round(self):
-        """auto 第一轮失败后，第二轮必须换成 IPv4 而不是再来一次 IPv6。"""
+    def test_auto_retries_with_same_auto_client(self):
+        """auto 第一轮失败后，第二轮仍在 auto 客户端上换一张新票，不强钉某一族。"""
         url, calls, _ = self._run(base="auto", bad_rounds=1)
         self.assertIn("good-node", url)
-        self.assertEqual(calls, ["auto", "ipv4"])
+        self.assertEqual(calls, ["auto", "auto"])
 
 
 class YspClientModeTest(unittest.TestCase):

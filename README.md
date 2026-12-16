@@ -85,7 +85,7 @@ services:
       HDIPTV_AGG_IP_MODE: "${HDIPTV_AGG_IP_MODE:-auto}"
       HDIPTV_KIDS_IP_MODE: "${HDIPTV_KIDS_IP_MODE:-auto}"
       HDIPTV_YSP_PLAIN: "${HDIPTV_YSP_PLAIN:-1}"
-      HDIPTV_WARM_NEXT: "${HDIPTV_WARM_NEXT:-1}"
+      HDIPTV_WARM_NEXT: "${HDIPTV_WARM_NEXT:-0}"
       PUBLIC_URL: "${PUBLIC_URL:-}"
       HDIPTV_SECRET: "${HDIPTV_SECRET:-}"
       HDIPTV_AUTO_REGION: "${HDIPTV_AUTO_REGION:-1}"
@@ -138,7 +138,7 @@ services:
       HDIPTV_AGG_IP_MODE: "${HDIPTV_AGG_IP_MODE:-auto}"
       HDIPTV_KIDS_IP_MODE: "${HDIPTV_KIDS_IP_MODE:-auto}"
       HDIPTV_YSP_PLAIN: "${HDIPTV_YSP_PLAIN:-1}"
-      HDIPTV_WARM_NEXT: "${HDIPTV_WARM_NEXT:-1}"
+      HDIPTV_WARM_NEXT: "${HDIPTV_WARM_NEXT:-0}"
       PUBLIC_URL: "${PUBLIC_URL:-}"
       HDIPTV_SECRET: "${HDIPTV_SECRET:-}"
       HDIPTV_AUTO_REGION: "${HDIPTV_AUTO_REGION:-1}"
@@ -217,7 +217,7 @@ docker compose logs -f
 | `HDIPTV_RELAY_CACHE_MB` | `96` | 分片缓存（MB），仅 `proxy` 模式 |
 | `HDIPTV_*_IP_MODE` | `auto` | 各模块走哪个地址族：`auto` / `ipv4` / `ipv6`。面板里改更方便，这里只是兜底 |
 | `HDIPTV_YSP_IPV4` / `HDIPTV_YSP_PLAIN` | `0` / `1` | 兼容开关，正常别动。某类频道整片 403 时再逐个试 |
-| `HDIPTV_WARM_NEXT` | `1` | 起播时顺手预热下一个台，关掉写 `0` |
+| `HDIPTV_WARM_NEXT` | `0` | 起播时顺手预热下一个台（省换台半秒，多花一张票；出口吃紧建议保持 `0`） |
 | `HDIPTV_LINES_PER_CHANNEL` | `1` | 订阅里每个台写几行。1 不重复；想要手动切线路写 2~4 |
 | `HDIPTV_AUTO_REGION` | `1` | 自动按省取源，写 `0` 关闭 |
 | `HDIPTV_REGION` | 空 | 手动指定省份（如 `hubei`），留空自动识别 |

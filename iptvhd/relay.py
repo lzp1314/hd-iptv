@@ -133,7 +133,8 @@ _ENTRY_BLIP = 15.0
 # 30 秒是 aki 用两天 1487 次 403 日志回放出来的拐点：冷却 5/15/30/60/120 秒
 # 分别挡掉 54/59/65/65/66% 的上游请求，30 秒之后再加长几乎不再多挡，
 # 只会让官方恢复后观众白等。
-_FORBIDDEN_COOLDOWN = 30.0
+_FORBIDDEN_SCHEDULE = (30.0, 60.0, 120.0, 300.0, 600.0)
+_FORBIDDEN_COOLDOWN = _FORBIDDEN_SCHEDULE[0]
 
 
 def _is_ysp_url(url: str) -> bool:
@@ -579,7 +580,9 @@ _RETRY_DELAYS = (1.0, 2.0, 3.0, 5.0)
 #   我们自己一轮轮续着——这就是「越要越死」。
 #
 # 所以窗口已死时按分钟级退避：先给上游留出解封时间，恢复一次立刻回到 5 秒。
-_RETRY_DELAYS_DEAD = (5.0, 15.0, 30.0, 60.0)
+# 连续被拒时按阶梯往上翻（30 秒 → 1 → 2 → 5 → 10 分钟），不再每 30 秒就
+# 回来撞一次、把出口的惩罚期一轮轮续住；拿到有效清单后计数清零。
+_RETRY_DELAYS_DEAD = (5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0)
 
 # 官方回「应版权方要求，暂停提供直播信号」后，这个台冷却一会儿再问。
 # 版权按节目走，一档节目没版权时整档都是这句话，换节目才可能恢复。
@@ -1388,6 +1391,7 @@ class Relay:
         # **只给面板看，不再参与调度**：以前它会让一个台被拒就停掉所有台的
         # 后台刷新，等于别人一个坏台害你看不了 CCTV-1。
         self._forbidden_until = 0.0
+        self._forbidden_trips = 0        # 连续「主备入口都 403」的次数，用来按阶梯拉长冷却
         # 出口预算（令牌桶）：正常播放每个台 5 秒才要一次清单，很闲；但播放器
         # 刷新订阅、检测可用性时会几十秒内把每个台的 /live/xxx.m3u8 全 GET 一遍，
         # 一次几十个请求打上去，正好撞上游的按 IP 限频——被限之后连正在看的人
@@ -2003,15 +2007,20 @@ class Relay:
                     self._next_try[slug] = now + min(3.0 * hits, 15.0)
 
     def _cool_all_forbidden(self, slug: str) -> None:
-        """主备入口同时 403：本机出口被限流，这个台 30 秒内一枪不打。
+        """主备入口同时 403（且换票也没救回）：本机出口被限流，按阶梯冷却。
 
         和 ``_mark_failed`` 的几秒退避是两种事：那种退避是「这一枪没打中，
         过两秒再试」；这个是「出口正在被惩罚，再试只会把惩罚续下去」。实测
-        被限之后连续 145 秒全是 403，中间一次没成功——继续每 5 秒敲一次，等于
-        自己把 30 秒的冷却拖成两分钟。
+        被限之后连续 145 秒全是 403，中间一次没成功——继续敲等于自己把冷却
+        续长。所以每次再被拒都把冷却按 ``_FORBIDDEN_SCHEDULE`` 拉长一档
+        （30 秒 → 1 → 2 → 5 → 10 分钟），拿到有效清单后由 ``_fetch_raw`` 清零。
         """
         with self._lock:
-            until = time.time() + _FORBIDDEN_COOLDOWN
+            delay = _FORBIDDEN_SCHEDULE[
+                min(self._forbidden_trips, len(_FORBIDDEN_SCHEDULE) - 1)
+            ]
+            self._forbidden_trips += 1
+            until = time.time() + delay
             self._next_try[slug] = max(self._next_try.get(slug, 0.0), until)
             self._forbidden_until = max(self._forbidden_until, until)
 
@@ -3026,6 +3035,9 @@ class Relay:
             if not soft:
                 self._mark_failed(slug, "上游返回的不是 m3u8 清单")
             raise RelayError("上游返回的不是 m3u8 清单")
+        # 拿到有效清单 = 出口通了：连续 403 的阶梯计数清零，下次被拒从 30 秒起。
+        with self._lock:
+            self._forbidden_trips = 0
         # 基准用**跳转之后**的地址：清单里的分片多是相对路径，拿原始地址拼会把
         # 播放器又指回那个还在下发 302 的域名（运营商 IPTV 就是这样）。
         return text, final or url

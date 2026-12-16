@@ -171,8 +171,13 @@ _pace_last = 0.0
 _deny_lock = threading.Lock()
 _deny_streak = 0
 _deny_until = 0.0
+# 连续被拒时的冷却阶梯（秒）：30 → 1 分钟 → 2 分钟 → 5 分钟 → 10 分钟。
+# 固定 30 秒时，冷却一到又去敲、再被拒再等 30 秒，等于自己把出口的惩罚期
+# 一轮轮续住；每成功一次（note_ok）清零，恢复到 30 秒档。
+_DENY_SCHEDULE = (30.0, 60.0, 120.0, 300.0, 600.0)
+_DENY_SECONDS = _DENY_SCHEDULE[0]
 _DENY_STREAK = 8
-_DENY_SECONDS = 30.0
+_deny_trips = 0
 # 两类拒绝要分开看：接口级（play_info）403/429 才是真限流；清单地址的 403
 # 多数只是「这张票用旧了」——央视频一个清单地址连取 2~5 次就 403，换张票立刻
 # 恢复，是设计内行为。以前两者同权，正常换票就把出口冷却顶出来了：一冷却就
@@ -194,30 +199,35 @@ def note_denied(kind: str = "api") -> None:
     """记一次「被上游拒绝」。按权重累计，够了就认为整条出口被限，停一会儿。
 
     ``kind="manifest"`` 权重为 0：清单 403 是换票信号，不是出口被封。
+    每次熔断按 ``_DENY_SCHEDULE`` 逐级拉长，成功一次由 ``note_ok`` 清零。
     """
-    global _deny_streak, _deny_until
+    global _deny_streak, _deny_until, _deny_trips
     weight = _DENY_WEIGHT.get(kind, 1)
     if weight <= 0:
         return
     with _deny_lock:
         _deny_streak += weight
         if _deny_streak >= _DENY_POINTS:
-            _deny_until = time.time() + _DENY_SECONDS
+            delay = _DENY_SCHEDULE[min(_deny_trips, len(_DENY_SCHEDULE) - 1)]
+            _deny_until = time.time() + delay
+            _deny_trips += 1
             _deny_streak = 0
 
 
 def note_ok() -> None:
-    global _deny_streak
+    global _deny_streak, _deny_trips
     with _deny_lock:
         _deny_streak = 0
+        _deny_trips = 0
 
 
 def reset_deny() -> None:
     """测试用：清掉熔断状态。"""
-    global _deny_streak, _deny_until
+    global _deny_streak, _deny_until, _deny_trips
     with _deny_lock:
         _deny_streak = 0
         _deny_until = 0.0
+        _deny_trips = 0
 
 
 def pace(min_gap: float = 0.3) -> None:
@@ -258,6 +268,15 @@ class YspTransient(YspError):
 
     所以这类失败要**原地、立刻、同一条路**再问一次，而不是睡 1.2 秒或者换
     地址族：空档只有一两秒，等完反而错过了。
+    """
+
+
+class YspRateLimited(YspError):
+    """取票接口本身 403/429：出口被限流。
+
+    HttpClient 的 auto 模式在拿到 403/429 时已经换另一族试过一次，结果仍是
+    拒绝——这时再换轮次重换票只是陪跑，还会把出口惩罚期续长。resolve 收到
+    它直接停手，交给 ``note_denied`` 的冷却阶梯。
     """
 
 
@@ -388,7 +407,8 @@ def play_info(
     True 等价于 ip_mode="ipv4"。都只作用于本次自建的客户端。
     """
     if denied():
-        raise YspError("上游限流中，暂停请求 60 秒")
+        wait = max(1, int(_deny_until - time.time() + 0.999))
+        raise YspError(f"上游限流中，暂停请求（约 {wait} 秒）")
     token = make_ckey(cnlid)
     query = urlencode({
         "atime": "120", "livepid": livepid, "cnlid": cnlid,
@@ -412,7 +432,8 @@ def play_info(
     resp = client.get(_INFO_URL + "?" + query, headers={"Accept": "application/json"})
     if resp.status in (403, 429):
         note_denied()
-    elif _usable(resp):
+        raise YspRateLimited(f"接口限流（{resp.status or resp.error}）")
+    if _usable(resp):
         note_ok()
     if not _usable(resp):
         raise YspError(f"接口无响应（{resp.error or resp.status}）")
@@ -491,28 +512,21 @@ def parse_segments(text: str) -> list[str]:
 def _round_mode(base: str, round_no: int) -> str:
     """第 ``round_no`` 轮该用哪个地址族。
 
-    **节点分配是随机的，跟取票时的出口族没有绑定关系**（2026-11-26 实测：用
-    IPv4 取票也分到过 ``hlsliveali``，用 IPv6 取票拿到过 ``dtocnc``）。所以这里
-    只做一件事：**让有限的几轮尽量覆盖两条地址族**，别把机会浪费在同一族上。
+    **单族主用，不再逐轮轮换 auto → ipv4 → ipv6。** 节点分配本来就是随机的，
+    跟取票时的出口族没有绑定关系；逐轮强钉另一个族，等于每失败一轮就换族
+    再换一张新票——两条出口一起撞 403、一起进惩罚期，反而更难恢复。auto 的
+    每一轮都交给同一个 auto 客户端：它内部有族记忆（``net.HttpClient``），只有
+    真被拒（403/429/5xx/超时）才换另一族试一次，换过之后记住能通的族，不会
+    每轮都先撞一遍 403。
 
-    只要某一族在 NAS 这条线路上取不到（超时、被拒、清单读一半断掉），同族重来
-    多少次都是同样的结果，唯一出路是换另一族重新取一张票。
-
-    ``auto`` 的第一轮交给 HttpClient 自己挑（它内部已有族记忆 + 失败换族），
-    第二轮直接钉 IPv4、第三轮钉 IPv6。**顺序有讲究**：面板默认就是 auto，而
-    实测里出事最多的场景是「IPv6 这条路半通不通、IPv4 干净」——把 IPv4 放在
-    第二轮，等于故障时第一跳就落到能用的那条路上，比再试一次 IPv6 快一轮。
-
-    历史上的错误版本是 ``("auto", "ipv6", "ipv6", "ipv4")``：四级台阶配
-    ``attempts=3``，第 2、3 轮重复同一个族，**IPv4 永远轮不到**。面板选「自适应」
-    时一旦 IPv6 不通就必然全灭，选「仅 IPv4」反而能用——这就是用户报的
-    「自适应播不了、换 IPv4 立刻能播」。
+    面板把地址族固定在 ipv4 / ipv6 时保留原顺序：前两轮本族，最后一轮才换
+    另一族兜底（强制单族时 HttpClient 内部同样会在 403 后换族救一次）。
     """
     if base == "ipv4":
         return ("ipv4", "ipv4", "ipv6")[min(max(round_no, 0), 2)]
     if base == "ipv6":
         return ("ipv6", "ipv6", "ipv4")[min(max(round_no, 0), 2)]
-    return ("auto", "ipv4", "ipv6")[min(max(round_no, 0), 2)]
+    return "auto"
 
 
 def resolve(
@@ -548,8 +562,8 @@ def resolve(
     # 另一条链路上重新开始计数。交替不但没减负，还把「一条被限、另一条还干净」
     # 这层容错拆掉了，两条一起进惩罚期，恢复反而更慢。
     #
-    # 所以回到「单族主用 + 清单 403 时换族重换票」（见 _round_mode）。换族只在
-    # 真被拒时发生，属于兜底，不是常态分配。
+    # 所以回到「单族主用」（见 _round_mode）：auto 的每一轮都用同一个 auto 客户端，
+    # 换族只在它真被拒（403/429/5xx/超时）时发生一次，属于兜底，不是常态分配。
     base_mode = "ipv4" if force_ipv4 else ip_mode
     shared = client or HttpClient(
         user_agent=UA, timeout=10, retries=2, force_ipv4=force_ipv4, ip_mode=base_mode
@@ -583,6 +597,11 @@ def resolve(
             info = _fetch_info(use_client, mode)
         except YspUnavailable:
             raise
+        except YspRateLimited as exc:
+            # 取票接口 403/429：HttpClient 内部已经换族试过，再换轮次重换票只是
+            # 陪跑，还会把出口的惩罚期续长。停手，交给冷却阶梯。
+            last = str(exc)
+            break
         except YspError as exc:
             last = str(exc)
             if "限流" in last:

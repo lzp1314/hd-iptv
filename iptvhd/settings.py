@@ -757,20 +757,21 @@ class Settings:
 
     @property
     def warm_next(self) -> bool:
-        """换台时是否预热「下一个央视频台」（默认开）。
+        """换台时是否预热「下一个央视频台」（默认关）。
 
         换到一个没人看过的台，第一份清单要现换票再取，两个串行往返加上播放器
         取首片、初始化解码器，就是换台那 1 秒。提前替下一个台把票据和清单取好，
         换过去时第一份清单直接命中缓存，省掉服务端那两个往返。
 
         代价是多花出口配额：每次成功换台约多 1 张票 + 1 次清单。出口本来就吃紧
-        （经常看到「按 IP 限流」）时可以关掉，换台会慢回原来的样子。
-        HDIPTV_WARM_NEXT 优先，其次 [relay] warm_next，默认开。
+        （经常看到「按 IP 限流」）时这笔开销会放大惩罚期，所以 2026-12-16 起
+        默认关；想要换台快一点可显式打开（HDIPTV_WARM_NEXT=1 或 warm_next=true）。
+        HDIPTV_WARM_NEXT 优先，其次 [relay] warm_next，默认关。
         """
         raw = os.environ.get("HDIPTV_WARM_NEXT")
         if raw is not None and str(raw).strip():
             return as_bool(raw)
-        return as_bool(self.get("relay", "warm_next", True))
+        return as_bool(self.get("relay", "warm_next", False))
 
     @property
     def public_url(self) -> str:
@@ -1186,6 +1187,11 @@ cartoons = true             # 第三方动画轮播（海绵宝宝等），内�
             "playlist_ttl = 5.0",
             1,
         )
+
+    # 0.11.23：换台预热改为默认关。旧模板里写的是 warm_next = true，宿主机那份
+    # config.toml 不会随镜像更新，不迁这一刀代码里的新默认值根本轮不到生效。
+    if "warm_next = true" in current:
+        current = current.replace("warm_next = true", "warm_next = false", 1)
 
     if current == original:
         return False
