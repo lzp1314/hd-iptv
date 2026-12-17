@@ -4,13 +4,13 @@
 * 输出按单个地址记账：IPv4 与 IPv6 各算各的，一条被限另一条可能完全正常；
 * 清单 URL 与取票时的地址族绑定——拿 v6 的票去 v4 取清单仍然 403，
   所以换族必须重换票（重新 play_info + 重新取清单），不能只换连接；
-* 惩罚期约 60~75 分钟，期间反复敲门可能续期。
+* 惩罚期实测 20~40 分钟（E4，每 10 分钟单探不续期；首个重罚样本约 60 分钟）。
 
 所以这里锁住：
 1. auto 默认先走 v4，被 403 就冷却这一族、换另一族用新票整轮重来；
 2. 两条族都在冷却 → 直接报冷却，不再发请求；
 3. 手动固定 ipv4 / ipv6 严格只走这一族，不偷偷换族；
-4. 冷却按 15→30→60 分钟升档，成功一次清零并记成 auto 首选族。
+4. 冷却按 10→15→20 分钟升档，成功一次清零并记成 auto 首选族。
 
 不联网，全部 mock。
 """
@@ -76,8 +76,8 @@ class FamilyCooldownTest(unittest.TestCase):
     def tearDown(self):
         ysp.reset_deny()
 
-    def test_block_escalates_15_30_60_minutes(self):
-        for want in (900.0, 1800.0, 3600.0, 3600.0):
+    def test_block_escalates_schedule_minutes(self):
+        for want in (600.0, 900.0, 1200.0, 1200.0):
             before = time.time()
             ysp.note_family_blocked("ipv4")
             remain = ysp._family_until["ipv4"] - before
