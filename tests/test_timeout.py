@@ -101,7 +101,8 @@ class BudgetTest(unittest.TestCase):
 
         self.assertLess(elapsed, 3.0, "预算到点必须收工，不能等 5 秒的慢探测")
         self.assertTrue(all(not s.ok for s in streams))
-        self.assertTrue(all("超时" in s.error for s in streams))
+        # 预算到点没轮到 / 没跑完的，要能和「单条探测超时」区分开，便于按模块记账
+        self.assertTrue(all("预算截断" in s.error for s in streams))
 
     def test_progress_and_order_are_kept(self):
         streams = self._streams(3)

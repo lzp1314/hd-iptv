@@ -79,7 +79,8 @@ class TestModuleSettings(unittest.TestCase):
         names = {o["name"] for o in catalog["others"]}
         self.assertNotIn("本地组播", names)
         self.assertNotIn("停用的", names)
-        self.assertEqual(catalog["custom"], {"count": 2, "enabled": 1})
+        # ledgers 是 v0.11.29 起附带的「上次运行台账」，没有结果时为空字典
+        self.assertEqual(catalog["custom"], {"count": 2, "enabled": 1, "ledgers": {}})
 
     def test_catalog_lists_disabled_module_as_off(self):
         from iptvhd.service import _module_catalog

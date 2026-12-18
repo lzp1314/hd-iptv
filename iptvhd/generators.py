@@ -406,8 +406,36 @@ class YangshipinCollector(Collector):
                 f"其余 {skipped} 个台跳过：上游按 IP 限流，冷却 60 秒（这一轮先沿用上一轮的地址）"
             )
 
-        # 按配置顺序输出，保证每次生成的列表顺序稳定
-        ordered = [results[row[0]] for row in rows if row[0] in results]
+        # 按配置顺序输出，保证每次生成的列表顺序稳定。
+        # 换地址失败的台不能直接丢掉：抽测轮整批被限流时，一台都换不到会把
+        # 央视频整组 61 个台从列表里清空（全量更新直接覆盖掉上一轮结果）。
+        # 失败的那几台退回「只登记频道名、地址播放时现换」——和 resolve=false
+        # 的非抽测轮完全一样，台还在，播放时由中转层重新取票。
+        ordered: list[Stream] = []
+        fallback = 0
+        for row in rows:
+            slug, name, _cnlid, _livepid, defn = row
+            got = results.get(slug)
+            if got is not None:
+                ordered.append(got)
+                continue
+            fallback += 1
+            target_defn = defn_override or defn
+            ordered.append(Stream(
+                url="",
+                raw_name=name,
+                group=_ysp_group(slug),
+                slug=slug,
+                tvg_id=name.split()[0].replace("-", ""),
+                hint_height=ysp.DEFN_HEIGHT.get(target_defn, 1080),
+                height=ysp.DEFN_HEIGHT.get(target_defn, 1080),
+                playlist_only=True,
+                ok=True,
+            ))
+        if fallback:
+            self.notes.append(
+                f"{fallback} 个台本轮换地址失败，退回只登记频道名（播放时由中转层现换地址）"
+            )
         return self._tag(ordered)
 
 

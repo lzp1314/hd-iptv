@@ -251,6 +251,9 @@ class RunReport:
     missing: list[dict] = field(default_factory=list)
     # 增量更新：本次只刷新了哪个模块（空 = 全量）。面板据此提示"其它模块保持不动"。
     scope_module: str = ""
+    # 分模块台账：每个展示模块从采集到产出频道各掉了多少、为什么掉。
+    # 结构见 pipeline._new_ledger()；旧版本 result.json 里没有这个字段。
+    modules: list[dict] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {
@@ -266,4 +269,5 @@ class RunReport:
             "sources": self.sources,
             "missing": self.missing,
             "scope_module": self.scope_module,
+            "modules": self.modules,
         }

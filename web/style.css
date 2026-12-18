@@ -677,6 +677,36 @@ code {
 .pill.g1080 { background: #ecfdf3; color: #15803d; }
 .pill.g720 { background: #fff7ed; color: #b45309; }
 
+.log-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.log-toolbar select {
+  margin-left: 4px;
+  padding: 3px 8px;
+  font-size: 13px;
+}
+.builtin-ledger {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+.module-ledger {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 46%;
+}
+
 .log {
   margin: 0;
   max-height: 240px;

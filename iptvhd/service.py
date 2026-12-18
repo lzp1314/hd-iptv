@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -438,6 +439,12 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
         for row in (((result or {}).get("report", {}) or {}).get("sources", []) or [])
         if str(row.get("name") or "").strip()
     }
+    # 分模块台账（v0.11.29 起）：采集→去重→探测→过滤→频道，卡片上直接展示
+    ledgers = {
+        str(row.get("name") or "").strip(): row
+        for row in (((result or {}).get("report", {}) or {}).get("modules", []) or [])
+        if isinstance(row, dict) and str(row.get("name") or "").strip()
+    }
     builtins: list[dict] = []
     for module, members in BUILTIN_MODULES.items():
         # 模块只要有任意一个底层源在、且没被面板关，就算开着
@@ -454,6 +461,7 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
             "channels": ch["groups"],
             "count": ch["total"],
             "collected": collected,
+            "ledger": ledgers.get(module),
         })
 
     from .kids import KIDS_MODULE
@@ -467,6 +475,7 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
         "channels": kids_found["groups"],
         "count": kids_found["total"],
         "collected": int(kids_stats.get("count") or 0) or kids_found["total"],
+        "ledger": ledgers.get(KIDS_MODULE),
     }
 
     # 少儿是独立采集模块，但它有专属卡片和独立开关，不能再混进「更多源」
@@ -483,6 +492,7 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
             "name": name,
             "type": str(item.get("type") or ""),
             "enabled": bool(item.get("enabled", True)),
+            "ledger": ledgers.get(display_module(name)),
         })
     # 自定义源不进「更多源」，但它那张卡片同样是网格里的一个模块。状态行的
     # 「共 N 个模块」要把它算上，否则用户加一条自定义源，这个总数反而不动。
@@ -495,8 +505,73 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     custom = {
         "count": len(custom_items),
         "enabled": sum(1 for x in custom_items if x.enabled),
+        # 自定义源的台账也带上，卡片上能和内置模块一样显示上次运行结果
+        "ledgers": {
+            x.name: ledgers.get(x.name)
+            for x in custom_items
+            if x.name in ledgers
+        },
     }
     return {"builtins": builtins, "others": others, "kids": kids, "custom": custom}
+
+
+# 日志行里的模块标记：[采集·第三方聚合源] / [探测·央视频] / [汇总·…]
+_MODULE_LOG_MARK = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*\[(?:采集|探测|汇总)·([^\]]+)\]")
+_MODULE_LOG_BRACKET = re.compile(r"^\[\d{1,2}:\d{2}:\d{2}\]\s*\[([^\]]+)\]")
+# 旧日志里用的短标签 → 模块名（日志分区时归到对应模块下）
+_MODULE_LOG_ALIAS = {"咪咕": "咪咕视频"}
+
+
+def _module_log_names(settings: Settings, result: dict | None = None) -> list[str]:
+    """日志分区用到的模块名：内置顺序 → 少儿 → 其它源 → 自定义源。"""
+    from .kids import KIDS_MODULE
+    from .settings import BUILTIN_MODULES
+
+    names: list[str] = list(BUILTIN_MODULES) + [KIDS_MODULE]
+    try:
+        for item in load_sources(settings):
+            m = display_module(str(item.get("name") or "").strip())
+            if m and m not in names:
+                names.append(m)
+    except Exception:  # noqa: BLE001 - 源配置坏了不影响日志页打开
+        pass
+    for row in (((result or {}).get("report", {}) or {}).get("modules", []) or []):
+        m = str(row.get("name") or "") if isinstance(row, dict) else ""
+        if m and m not in names:
+            names.append(m)
+    return names
+
+
+def _module_tag_of(line: str, names: set[str]) -> str:
+    """这一行日志属于哪个模块；公共步骤（去重/归一化/网络/设置…）返回空串。"""
+    m = _MODULE_LOG_MARK.match(line)
+    if m:
+        return m.group(1).strip()
+    b = _MODULE_LOG_BRACKET.match(line)
+    if b:
+        tag = b.group(1).strip()
+        tag = _MODULE_LOG_ALIAS.get(tag, tag)
+        if tag in names:
+            return tag
+    return ""
+
+
+def _log_sections(logs: list[str], names: list[str], *, per_module: int = 80) -> dict:
+    """运行日志按模块分区：每个模块各自保留最近 ``per_module`` 条，互不挤压。"""
+    known = set(names)
+    mods: dict[str, list[str]] = {n: [] for n in names}
+    global_lines: list[str] = []
+    for line in logs:
+        tag = _module_tag_of(line, known)
+        if tag:
+            mods.setdefault(tag, []).append(line)
+        else:
+            global_lines.append(line)
+    return {
+        "all": logs[-300:],
+        "global": global_lines[-per_module:],
+        "modules": {n: rows[-per_module:] for n, rows in mods.items()},
+    }
 
 
 def _module_disabled_names(settings: Settings) -> set[str]:
@@ -838,7 +913,9 @@ class State:
         print(line, flush=True)
         with self.lock:
             self.logs.append(line)
-            self.logs = self.logs[-200:]
+            # 600 行原始缓冲：面板「运行日志」按模块分区时从这里面筛，
+            # 官方源 91 行逐条日志不至于把其它模块的记录挤没
+            self.logs = self.logs[-600:]
 
     # ---------------- 频道级线路 ----------------
     def _ensure_lines(self) -> None:
@@ -1725,6 +1802,7 @@ def make_handler(state: State):
                 result = load_result(settings) or {}
                 relay_stats = state.relay.stats()
                 pre = secret_prefix(settings.secret)
+                log_module_names = _module_log_names(settings, result)
                 self._json(
                     {
                         "version": __version__,
@@ -1745,6 +1823,9 @@ def make_handler(state: State):
                         # 按当前启用的源 / 隐藏 / 少儿轮播现算的可见统计（顶部卡片用）
                         "stats": _visible_stats(result, settings),
                         "logs": state.logs[-40:],
+                        # 运行日志按模块分区：每个模块各自最近 80 条，互不挤压
+                        "log_sections": _log_sections(state.logs, log_module_names),
+                        "log_modules": log_module_names,
                         "settings": state.current_settings(result),
                         "base": self._base(),
                         # 这条宽带是哪里的。只用于面板提示，采集流程不看它。

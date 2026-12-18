@@ -566,13 +566,14 @@ def probe_many(
                     on_stall(len(pending), stalled)
                     last_warn = time.monotonic()
 
-        # 到点还没回来的：排队的直接取消，正在跑的交给各自的单条时限收尾，
-        # 这里先按「超时」记下，别让它们拖着整轮不结束。
+        # 到点还没回来的：排队的直接取消，正在跑的交给各自的单条时限收尾。
+        # 这里和「单条探测超时」分开记成「预算截断」：前者是源太慢，后者是这一批
+        # 没轮到/没时间了，台账上要能一眼分清（分模块预算后尤其重要）。
         for fut in pending:
             fut.cancel()
             stream = futures[fut]
             stream.ok = False
-            stream.error = stream.error or "探测超时"
+            stream.error = stream.error or "预算截断"
     finally:
         # 不能 wait=True：那样等于把「不等长尾」的初衷又撤销了
         pool.shutdown(wait=False, cancel_futures=True)

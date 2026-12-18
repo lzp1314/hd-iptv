@@ -466,6 +466,12 @@
 
   <section class="panel view" id="logPanel" data-view="logs" hidden>
     <h2>运行日志</h2>
+    <div class="log-toolbar">
+      <label>按模块查看
+        <select id="logFilter"><option value="all">全部</option></select>
+      </label>
+      <span class="hint">每个模块单独记台账、单独保留最近 80 条日志，互不挤压</span>
+    </div>
     <pre id="log" class="log"></pre>
   </section>
   </main>

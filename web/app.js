@@ -230,6 +230,60 @@ function fillOverview(d) {
   if (runningEl) runningEl.title = d.last_error || "";
 }
 
+// 分模块台账（report.modules）：每个模块从采集到产出频道各掉了多少、为什么掉。
+// 卡片上显示一行摘要，完整分类原因放在 title 里。
+function ledgerText(led) {
+  if (!led || typeof led !== "object") return "";
+  const parts = [`采集 ${Number(led.collected) || 0}`];
+  if (Number(led.duplicates) > 0) parts.push(`去重后 ${Number(led.deduped) || 0}`);
+  parts.push(`探测 ${Number(led.probed) || 0}（通 ${Number(led.probe_ok) || 0}）`);
+  parts.push(`可用 ${Number(led.alive) || 0}`);
+  parts.push(`${Number(led.channels) || 0} 个频道`);
+  let txt = `上次运行：${parts.join(" → ")}`;
+  const reasons = [];
+  const dp = led.dropped_probe || {};
+  const df = led.dropped_filter || {};
+  Object.keys(dp).sort((a, b) => dp[b] - dp[a]).slice(0, 3).forEach((k) => reasons.push(`${k} ${dp[k]}`));
+  Object.keys(df).sort((a, b) => df[b] - df[a]).slice(0, 2).forEach((k) => reasons.push(`${k} ${df[k]}`));
+  if (reasons.length) txt += `｜未进列表：${reasons.join("、")}`;
+  if (Array.isArray(led.errors) && led.errors.length) txt += `｜错误：${led.errors[0]}`;
+  return txt;
+}
+
+function ledgerShort(led) {
+  if (!led || typeof led !== "object") return "";
+  return `采集 ${Number(led.collected) || 0} → 可用 ${Number(led.alive) || 0} · ${Number(led.channels) || 0} 台`;
+}
+
+// 运行日志按模块渲染：每个模块各自保留最近 80 条，互不挤压。
+function renderLogBox(d) {
+  const box = $("log");
+  if (!box) return;
+  const sec = d && d.log_sections;
+  const names = Array.isArray(d && d.log_modules) ? d.log_modules : [];
+  const sel = $("logFilter");
+  if (sel && names.length) {
+    const cur = sel.value || "all";
+    const opts = [`<option value="all">全部</option>`, `<option value="global">公共步骤</option>`]
+      .concat(names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`));
+    sel.innerHTML = opts.join("");
+    sel.value = Array.from(sel.options).some((o) => o.value === cur) ? cur : "all";
+  }
+  let lines;
+  if (!sec) {
+    lines = (d && d.logs) || [];
+  } else {
+    const pick = sel ? sel.value : "all";
+    const mods = sec.modules || {};
+    if (pick === "all") lines = sec.all || d.logs || [];
+    else if (pick === "global") lines = sec.global || [];
+    else lines = mods[pick] || [];
+  }
+  const joined = (lines || []).join("\n");
+  box.textContent = joined || (sel && sel.value !== "all" ? "这个模块最近没有日志" : "暂无日志");
+  box.scrollTop = box.scrollHeight;
+}
+
 async function loadStatus() {
   try {
     const r = await fetch("api/status", { cache: "no-store" });
@@ -377,10 +431,7 @@ async function loadStatus() {
     fillRemoteLogoNote(d.settings || {}, d.remote_logos || {});
     fillSettings(d.settings || {});
 
-    const logs = (d.logs || []).join("\n");
-    const box = $("log");
-    box.textContent = logs || "暂无日志";
-    box.scrollTop = box.scrollHeight;
+    renderLogBox(d);
   } catch (e) {
     setDot("err");
     $("log").textContent = "无法连接服务：" + e;
@@ -525,6 +576,7 @@ function fillSettings(s) {
       } else {
         updateBtn = `<button type="button" class="builtin-update" data-update="${esc(name)}">更新此源</button>`;
       }
+      const ledTxt = ledgerText(m.ledger);
       return `<div class="builtin-module${busy ? " is-updating" : ""}" data-module="${esc(name)}">`
         + `<div class="builtin-head">`
         + `<label class="builtin-toggle">`
@@ -534,6 +586,7 @@ function fillSettings(s) {
         + `<span class="module-type">${types.map(esc).join(" / ")}</span>`
         + `</div>`
         + `<p class="builtin-status ${busy ? "busy" : statusCls}">${esc(statusTxt)}</p>`
+        + (ledTxt ? `<p class="hint builtin-ledger" title="${esc(ledTxt)}">${esc(ledTxt)}</p>` : "")
         + (chips ? `<div class="builtin-chips">${chips}</div>` : `<p class="hint">${detail}</p>`)
         + `<div class="builtin-actions">`
         + updateBtn
@@ -581,6 +634,7 @@ function fillSettings(s) {
     } else {
       kidsBtn = `<button type="button" class="builtin-update" data-update="少儿频道">更新此源</button>`;
     }
+    const kidLed = ledgerText(kids.ledger);
     $("builtinModules").insertAdjacentHTML("beforeend",
       `<div class="builtin-module${kidsBusy ? " is-updating" : ""}" data-module="少儿频道">`
       + `<div class="builtin-head">`
@@ -589,6 +643,7 @@ function fillSettings(s) {
       + `<span class="module-type">独立少儿源</span>`
       + `</div>`
       + `<p class="builtin-status ${kidsBusy ? "busy" : (kidsOn ? "on" : "off")}">${esc(kidStatus)}</p>`
+      + (kidLed ? `<p class="hint builtin-ledger" title="${esc(kidLed)}">${esc(kidLed)}</p>` : "")
       + (kidChips ? `<div class="builtin-chips">${kidChips}</div>` : "")
       + `<div class="kids-cartoon-row"${kidsOn ? "" : " hidden"}>`
       + `<label class="chk"><input type="checkbox" id="kidsCartoons"${kidsCartoon ? " checked" : ""}>`
@@ -612,10 +667,12 @@ function fillSettings(s) {
   if ($("moduleList")) {
     $("moduleList").innerHTML = others.map((m) => {
       const name = String(m.name || "");
+      const led = ledgerShort(m.ledger);
       return `<label class="module-row" data-module="${esc(name)}">`
         + `<input type="checkbox" class="module-switch"${m.enabled ? " checked" : ""}>`
         + `<span class="module-name">${esc(name)}</span>`
         + `<span class="module-type">${esc(String(m.type || ""))}</span>`
+        + (led ? `<span class="module-ledger" title="${esc(ledgerText(m.ledger))}">${esc(led)}</span>` : "")
         + "</label>";
     }).join("") || '<p class="hint">没有其它源。</p>';
   }
@@ -1885,7 +1942,10 @@ function renderCustomSources() {
     const modeLabel = (customModes.find((m) => m.value === item.mode) || {}).label || "自动识别";
     const lines = String(item.lines || "");
     const where = lines ? `逐行 ${lines.split("\n").length} 条` : (item.url || "（没填地址）");
-    meta.textContent = `${modeLabel} · ${where}`;
+    const ledMap = ((((lastStatus || {}).settings || {}).modules || {}).custom || {}).ledgers || {};
+    const led = ledgerShort(ledMap[item.name]);
+    meta.textContent = `${modeLabel} · ${where}` + (led ? ` · 上次 ${led}` : "");
+    if (led) meta.title = ledgerText(ledMap[item.name]);
     main.append(name, meta);
 
     const actions = document.createElement("div");
@@ -2254,6 +2314,11 @@ document.addEventListener("DOMContentLoaded", () => {
     if (group) hideGroup(group.dataset.hideGroup);
   });
   if ($("btnUnhideAll")) $("btnUnhideAll").addEventListener("click", unhideAll);
+  if ($("logFilter")) {
+    $("logFilter").addEventListener("change", () => {
+      if (lastStatus) renderLogBox(lastStatus);
+    });
+  }
 
   $("btnClosePlayer").addEventListener("click", closePlayer);
   $("btnGoLive").addEventListener("click", goLive);

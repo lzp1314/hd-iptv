@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import tomllib
@@ -31,6 +32,120 @@ Logger = Callable[[str], None]
 
 def _noop(_: str) -> None:
     return None
+
+
+# --------------------------------------------------------------------------- #
+# 分模块台账与有序处理
+#
+# 全量更新时各模块的流曾经混在一锅里探测、共用一个预算，结果大源（聚合源
+# 一千多条）占满预算，小源（优选 IP、自定义源）一条都没轮到，还统一记成
+# 「探测超时」，看不出是慢还是没排上。现在每个展示模块有自己的台账和预算，
+# 日志按模块分区，面板可以按模块看，互不挤压。
+# --------------------------------------------------------------------------- #
+# 处理顺序：官方源先串行慢探（不占并发池），其余按这个顺序逐个模块跑完。
+_MODULE_ORDER = ("运营商官方源", "央视频", "咪咕视频", "第三方聚合源", "少儿频道")
+# 每个模块探测预算的保底秒数（条数再少也给它这么多，保证小源能探完）
+_MODULE_BUDGET_FLOOR = 60.0
+
+# 探测失败原因归类（台账里按这个计数，避免一条条长报错堆在一起）
+_PROBE_REASON_RULES = (
+    ("预算截断", ("预算截断",)),
+    ("探测超时", ("超时", "Timeout", "timed out", "长时间读不完")),
+    ("广告/占位源", ("同一个地址被多个台共用",)),
+    ("HTTP 403", ("403",)),
+    ("HTTP 404", ("404",)),
+    ("非 m3u8 清单", ("m3u8", "清单")),
+)
+
+
+def _order_modules(names: list[str]) -> list[str]:
+    """把模块名排成固定顺序：内置优先，其余（自定义源等）保持出现顺序。"""
+    seen: list[str] = []
+    for n in names:
+        if n and n not in seen:
+            seen.append(n)
+    head = [m for m in _MODULE_ORDER if m in seen]
+    return head + [m for m in seen if m not in _MODULE_ORDER]
+
+
+def _order_collectors(collectors: list[Collector]) -> list[Collector]:
+    """同一模块的采集器排在一起，日志和预算都按模块成段，不交错。"""
+    order = _order_modules([display_module(c.name) for c in collectors])
+    rank = {m: i for i, m in enumerate(order)}
+    return sorted(collectors, key=lambda c: rank.get(display_module(c.name), len(rank)))
+
+
+def _new_ledger(name: str) -> dict:
+    """一个展示模块的台账：从采集到产出频道，每一步都记数、记原因。"""
+    return {
+        "name": name,
+        "collectors": [],
+        "collected": 0,
+        "deduped": 0,
+        "duplicates": 0,
+        "matched": 0,
+        "probed": 0,
+        "probe_ok": 0,
+        "alive": 0,
+        "dropped_probe": {},
+        "dropped_filter": {},
+        "channels": 0,
+        "probe_budget": 0.0,
+        "probe_elapsed": 0.0,
+        "elapsed": 0.0,
+        "errors": [],
+        "notes": [],
+    }
+
+
+def _probe_reason(error: str) -> str:
+    """把一条探测错误归成一类；台账、日志、面板都用同一套分类名。"""
+    text = str(error or "").strip() or "未知"
+    for label, hints in _PROBE_REASON_RULES:
+        if any(h in text for h in hints):
+            return label
+    return text[:40]
+
+
+def _module_probe_budgets(sizes: dict[str, int], settings: Settings) -> dict[str, float]:
+    """按模块分配探测预算（秒）。
+
+    需求估算 = 保底 60s 与「条数 / 并发 × 单条上限」取大；总需求不超过全局
+    ``probe_budget`` 时各拿各的，超了就按需求比例分、并给每个模块保底一份，
+    这样小源不会被大源挤到 0，被截断的只会是超出自己份额的大源。
+    """
+    if not sizes:
+        return {}
+    total_budget = max(0.0, float(settings.probe_budget))
+    conc = max(1, int(settings.concurrency))
+    timeout = max(0.0, float(settings.probe_timeout))
+    try:
+        floor = float(settings.get("probe", "module_floor", _MODULE_BUDGET_FLOOR))
+    except (TypeError, ValueError):
+        floor = _MODULE_BUDGET_FLOOR
+    floor = max(0.0, floor)
+    need = {
+        m: max(floor, math.ceil(max(0, n) / conc) * timeout)
+        for m, n in sizes.items()
+    }
+    total_need = sum(need.values())
+    if total_budget <= 0:
+        # 0 = 不设预算（由单条上限兜底）；给一个和需求一样的数，不当作截断
+        return need
+    if total_need <= total_budget:
+        return need
+    min_floor = min(floor, total_budget / max(1, len(sizes)))
+    alloc = {
+        m: max(min_floor, total_budget * need[m] / total_need) for m in sizes
+    }
+    over = sum(alloc.values()) - total_budget
+    if over > 0:
+        free = {m: alloc[m] - min_floor for m in sizes if alloc[m] > min_floor}
+        free_total = sum(free.values())
+        if free_total > 0:
+            for m, v in free.items():
+                alloc[m] -= min(over * v / free_total, v)
+    return alloc
 
 
 def load_sources(settings: Settings, log: Logger | None = None) -> list[dict]:
@@ -274,7 +389,9 @@ def _extract_measure(streams: list, settings: Settings) -> None:
     _save_measure(settings, cache)
 
 
-def _official_log_line(stream: Stream, elapsed: float | None, done: int, total: int) -> str:
+def _official_log_line(
+    stream: Stream, elapsed: float | None, done: int, total: int, module: str = "运营商官方源",
+) -> str:
     """官方源串行探测的逐条日志。
 
     咪咕/央视频这类「播放时才换票」的源，采集阶段只登记频道（playlist_only
@@ -283,7 +400,7 @@ def _official_log_line(stream: Stream, elapsed: float | None, done: int, total: 
     故障。这里对它们改标「播放时测速」，和真正测过速率的本省源区分开。
     """
     name = stream.channel or stream.raw_name or "?"
-    prefix = f"[官方源] {done}/{total} {name}"
+    prefix = f"[探测·{module}] {done}/{total} {name}"
     if elapsed is None:
         result = "同台备用" if stream.ok else (stream.error or "跳过")
         return f"{prefix} — {result}"
@@ -311,35 +428,42 @@ def _collect(settings: Settings, collectors: list[Collector], log: Logger) -> tu
     stats: list[dict] = []
     for collector in collectors:
         started = time.monotonic()
+        module = display_module(collector.name)
         try:
             got = collector.collect(client)
+            notes = [str(x) for x in (getattr(collector, "notes", []) or []) if str(x).strip()]
             streams.extend(got)
             stats.append(
                 {
                     "name": collector.name,
                     "type": collector.kind,
+                    "module": module,
                     "count": len(got),
                     "elapsed": round(time.monotonic() - started, 2),
                     "error": "",
+                    "notes": notes,
                 }
             )
-            log(f"[采集] {collector.name}（{collector.kind}）→ {len(got)} 条")
-            for note in getattr(collector, "notes", []) or []:
-                log(f"    跳过 {note}")
+            log(f"[采集·{module}] {collector.name}（{collector.kind}）→ {len(got)} 条")
+            for note in notes:
+                log(f"    [{module}] 跳过 {note}")
         except Exception as exc:  # noqa: BLE001 - 单个源失败不影响其它源
+            notes = [str(x) for x in (getattr(collector, "notes", []) or []) if str(x).strip()]
             stats.append(
                 {
                     "name": collector.name,
                     "type": collector.kind,
+                    "module": module,
                     "count": 0,
                     "elapsed": round(time.monotonic() - started, 2),
                     "error": str(exc),
+                    "notes": notes,
                 }
             )
-            log(f"[采集] {collector.name} 失败：{exc}")
+            log(f"[采集·{module}] {collector.name} 失败：{exc}")
             # 失败时的诊断信息（比如镜像挨个试都没通）比错误本身更有用
-            for note in getattr(collector, "notes", []) or []:
-                log(f"    {note}")
+            for note in notes:
+                log(f"    [{module}] {note}")
     return streams, stats
 
 
@@ -370,12 +494,16 @@ def _migu_pid(slug: str) -> str:
     return slug[2:] if slug.startswith("m:") and slug[2:].isdigit() else ""
 
 
-def _assign_all(streams: list[Stream], matcher: ChannelMatcher, log: Logger) -> int:
+def _assign_all(
+    streams: list[Stream], matcher: ChannelMatcher, log: Logger,
+    matched_by: dict[str, int] | None = None,
+) -> int:
     """给每条流填归一化频道名；模板里没有的台也保留原名。
 
     模块模式下 channels.txt 不再是「输出白名单」，只用来把各源对同一个台的
     不同叫法统一成一个名字（EPG、收藏、面板隐藏都靠它）。匹配不上的用原始
     名字，这样咪咕的 127 台、聚合源里的地方台不会被模板裁掉。
+    ``matched_by`` 传入时按展示模块分别计数，供分模块台账使用。
     """
     matched = 0
     for s in streams:
@@ -387,6 +515,9 @@ def _assign_all(streams: list[Stream], matcher: ChannelMatcher, log: Logger) -> 
         if result.channel is not None:
             s.channel = result.channel.name
             matched += 1
+            if matched_by is not None:
+                mod = display_module(s.source)
+                matched_by[mod] = matched_by.get(mod, 0) + 1
         else:
             s.channel = (s.raw_name or "").strip()
         s.channel_group = result.channel.group if result.channel else (s.group or "未分组")
@@ -447,47 +578,47 @@ def _assign(streams: list[Stream], channels: list[Channel], matcher: ChannelMatc
     return by_channel, unmatched
 
 
-def _filter(streams: list[Stream], settings: Settings) -> list[Stream]:
+def _filter_reason(s: Stream, settings: Settings) -> str:
+    """这条流没进最终列表的原因；能通过返回空串。_filter 与分模块台账共用同一口径。"""
+    if not s.ok:
+        return "探测未通过"
     min_h = settings.min_height
     max_h = settings.max_height
     min_speed = settings.min_speed_mbps
     allow_unknown = settings.allow_unknown
     ratio = settings.speed_ratio
-    kept: list[Stream] = []
-    for s in streams:
-        if not s.ok:
-            continue
-        if _migu_pid(s.slug):
-            # 官方现换票源：游客档只有 540P，套 720P 门槛会被整批筛掉。
-            # 门槛是给第三方聚合源设的——一条稳的官方 540P 比标 720P 却
-            # 一直等分片的聚合源流畅得多；排序里的官方加权会保证本省
-            # 运营商源仍然排在它前面。
-            kept.append(s)
-            continue
-        if s.custom:
-            # 自定义源（rtp2http / 本地列表）没有多档画质可选，也报不出分辨率：
-            # 裸流能下到字节就说明能用，套 720P 门槛会把整组台全筛掉。
-            # 「不可用」在探测阶段已经挡过了（ok=False 在上面）。
-            kept.append(s)
-            continue
-        if s.height:
-            if s.height < min_h:
-                continue
-            # 画质上限：4K 对家用带宽和盒子的负担远大于收益，默认砍掉
-            if max_h and s.height > max_h:
-                continue
-        elif not allow_unknown:
-            continue
-        if s.speed_mbps:
-            # 门槛按画质分档，不再一刀切 0.8 Mbps：那个数字连 480P 都勉强，
-            # 1080P 标称 1.33 Mbps 的源照样放行，结果就是播一卡一。
-            # 取「该档画质所需带宽 × speed_ratio」当底线——留出线路波动的余量，
-            # 又不至于把「刚好够」的源全砍光（砍光就只能回落央视频换票）。
-            floor = max(min_speed, need_mbps(s.height) * ratio)
-            if s.speed_mbps < floor:
-                continue
-        kept.append(s)
-    return kept
+    if _migu_pid(s.slug):
+        # 官方现换票源：游客档只有 540P，套 720P 门槛会被整批筛掉。
+        # 门槛是给第三方聚合源设的——一条稳的官方 540P 比标 720P 却
+        # 一直等分片的聚合源流畅得多；排序里的官方加权会保证本省
+        # 运营商源仍然排在它前面。
+        return ""
+    if s.custom:
+        # 自定义源（rtp2http / 本地列表）没有多档画质可选，也报不出分辨率：
+        # 裸流能下到字节就说明能用，套 720P 门槛会把整组台全筛掉。
+        # 「不可用」在探测阶段已经挡过了（ok=False 在上面）。
+        return ""
+    if s.height:
+        if s.height < min_h:
+            return f"画质低于 {min_h}P"
+        # 画质上限：4K 对家用带宽和盒子的负担远大于收益，默认砍掉
+        if max_h and s.height > max_h:
+            return f"画质高于 {max_h}P"
+    elif not allow_unknown:
+        return "画质未知"
+    if s.speed_mbps:
+        # 门槛按画质分档，不再一刀切 0.8 Mbps：那个数字连 480P 都勉强，
+        # 1080P 标称 1.33 Mbps 的源照样放行，结果就是播一卡一。
+        # 取「该档画质所需带宽 × speed_ratio」当底线——留出线路波动的余量，
+        # 又不至于把「刚好够」的源全砍光（砍光就只能回落央视频换票）。
+        floor = max(min_speed, need_mbps(s.height) * ratio)
+        if s.speed_mbps < floor:
+            return "速率不达标"
+    return ""
+
+
+def _filter(streams: list[Stream], settings: Settings) -> list[Stream]:
+    return [s for s in streams if _filter_reason(s, settings) == ""]
 
 
 # 同一个最终地址上出现几个不同的台，就判定为广告农场 / 占位源。
@@ -547,41 +678,54 @@ def _drop_shared_endpoints(streams: list[Stream], log: Logger) -> int:
 
 
 def _probe_candidates(
-    candidates: list[Stream], client, settings: Settings, log: Logger
+    candidates: list[Stream], client, settings: Settings, log: Logger,
+    *, module: str = "", budget: float | None = None,
 ) -> None:
-    """探测候选，分两拨打：聚合源并发，运营商官方源串行。
+    """探测一个模块的候选，分两拨打：普通源并发，运营商官方源串行。
 
     官方源（移动/电信 IPTV 的 ``1700xxxxxx`` 账号）按出口 IP 记账，并发几十条
     清单请求就会被限成「302 无限循环」，之后连单条都取不到。所以两拨必须分开，
     不能让 200 多条聚合源把它一起冲掉。
+
+    ``budget`` 传这个模块自己的探测预算（秒）；不传沿用全局 ``probe_budget``。
+    预算到点没轮到的流由 :func:`probe_many` 标为「预算截断」，和单条超时区分开。
     """
+    tag = f"探测·{module}" if module else "探测"
+    eff_budget = float(settings.probe_budget if budget is None else budget)
     official = [s for s in candidates if s.trusted]
     others = [s for s in candidates if not s.trusted]
 
     if others:
-        log(
-            f"[探测] 开始并发探测 {len(others)} 条（并发 {settings.concurrency}，"
-            f"单条上限 {settings.probe_timeout:.0f}s，整批预算 {settings.probe_budget:.0f}s）"
-        )
+        if eff_budget <= 0.05:
+            # 模块的份额被前面的模块用完，或全局预算为 0：不再发请求，直接记账
+            for s in others:
+                s.ok = False
+                s.error = s.error or "预算截断"
+            log(f"[{tag}] 预算已用完，{len(others)} 条未探测（按不可用处理）")
+        else:
+            log(
+                f"[{tag}] 开始并发探测 {len(others)} 条（并发 {settings.concurrency}，"
+                f"单条上限 {settings.probe_timeout:.0f}s，本模块预算 {eff_budget:.0f}s）"
+            )
 
-        def on_progress(done: int, total: int) -> None:
-            if done == total or done % max(1, total // 10) == 0:
-                log(f"[探测] {done}/{total}")
+            def on_progress(done: int, total: int) -> None:
+                if done == total or done % max(1, total // 10) == 0:
+                    log(f"[{tag}] {done}/{total}")
 
-        def on_stall(pending: int, seconds: float) -> None:
-            # 长尾阻塞的实时提示：以前面板停在「297/332」就再没动静，只能干等
-            log(f"! [探测] {pending} 条已 {seconds:.0f}s 没有返回（慢源，到点会丢弃）")
+            def on_stall(pending: int, seconds: float) -> None:
+                # 长尾阻塞的实时提示：以前面板停在「297/332」就再没动静，只能干等
+                log(f"! [{tag}] {pending} 条已 {seconds:.0f}s 没有返回（慢源，到点会丢弃）")
 
-        probe_many(
-            others,
-            client,
-            concurrency=settings.concurrency,
-            sample_bytes=settings.sample_bytes,
-            per_stream_timeout=settings.probe_timeout,
-            budget=settings.probe_budget,
-            on_progress=on_progress,
-            on_stall=on_stall,
-        )
+            probe_many(
+                others,
+                client,
+                concurrency=settings.concurrency,
+                sample_bytes=settings.sample_bytes,
+                per_stream_timeout=settings.probe_timeout,
+                budget=eff_budget,
+                on_progress=on_progress,
+                on_stall=on_stall,
+            )
 
     if official:
         try:
@@ -592,18 +736,18 @@ def _probe_candidates(
         per_item = settings.official_timeout
         streak = settings.official_timeout_streak
         log(
-            f"[探测·官方源] {len(official)} 条串行慢探（每条间隔 {gap:.1f}s，"
+            f"[{tag}] {len(official)} 条串行慢探（每条间隔 {gap:.1f}s，"
             f"单条上限 {per_item:.0f}s，同台最多探 {tries} 条）"
             "——这路一并发就会被 CDN 限成 302 死循环"
         )
 
         def on_line(stream: Stream, elapsed: float | None, done: int, total: int) -> None:
             # 每条都留一行：面板上「卡住不动」的时候，唯一能定位问题台的信息就是它。
-            log(_official_log_line(stream, elapsed, done, total))
+            log(_official_log_line(stream, elapsed, done, total, module or "运营商官方源"))
 
         def on_official(done: int, total: int) -> None:
             if done == total:
-                log(f"[探测·官方源] 完成 {done}/{total}")
+                log(f"[{tag}] 完成 {done}/{total}")
 
         reason = probe_gentle(
             official,
@@ -620,7 +764,70 @@ def _probe_candidates(
             on_line=on_line,
         )
         if reason:
-            log(f"! [探测·官方源] {reason}")
+            log(f"! [{tag}] {reason}")
+
+
+def _probe_by_module(
+    candidates: list[Stream], client, settings: Settings, log: Logger,
+    modules: list[str], ledgers: dict[str, dict] | None = None,
+) -> None:
+    """按模块顺序逐个探测，每个模块拿自己那份预算。
+
+    模块之间串行、模块内沿用全局并发数：总并发不放大（不更容易触发上游限流），
+    而小源的份额有保底，不会被排在前面的千条大源全部吃掉。
+    """
+    by_mod: dict[str, list[Stream]] = {}
+    for s in candidates:
+        by_mod.setdefault(display_module(s.source), []).append(s)
+
+    sizes = {
+        m: sum(1 for s in rows if not s.trusted)
+        for m, rows in by_mod.items()
+    }
+    budgets = _module_probe_budgets({m: n for m, n in sizes.items() if n > 0}, settings)
+    total_budget = max(0.0, float(settings.probe_budget))
+    started = time.monotonic()
+
+    for m in _order_modules(list(modules) + [x for x in by_mod if x not in modules]):
+        rows = by_mod.get(m)
+        if not rows:
+            continue
+        t0 = time.monotonic()
+        if m in budgets:
+            remaining = max(0.0, total_budget - (time.monotonic() - started)) if total_budget > 0 else budgets[m]
+            share = min(budgets[m], remaining)
+        else:
+            share = None  # 只有官方源这种串行慢探的模块，不占并发预算
+        _probe_candidates(rows, client, settings, log, module=m, budget=share)
+        if ledgers is not None and m in ledgers:
+            ledgers[m]["probe_budget"] = round(float(share or 0.0), 1)
+            ledgers[m]["probe_elapsed"] = round(time.monotonic() - t0, 2)
+
+
+def _fmt_reasons(counts: dict[str, int]) -> str:
+    return "、".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -kv[1]) if v)
+
+
+def _log_module_summary(ledger: dict, log: Logger) -> None:
+    """每个模块一条收尾汇总，把采集到产出的账一次说清。"""
+    name = str(ledger.get("name") or "")
+    parts = [f"采集 {ledger.get('collected', 0)}"]
+    if ledger.get("duplicates"):
+        parts.append(f"去重后 {ledger.get('deduped', 0)}（重复 {ledger.get('duplicates', 0)}）")
+    parts.append(f"探测 {ledger.get('probed', 0)}（通 {ledger.get('probe_ok', 0)}）")
+    parts.append(f"过滤后可用 {ledger.get('alive', 0)}")
+    parts.append(f"{ledger.get('channels', 0)} 个频道")
+    line = f"[汇总·{name}] " + " → ".join(parts)
+    dp = ledger.get("dropped_probe") or {}
+    df = ledger.get("dropped_filter") or {}
+    if dp:
+        line += f"；未通过探测：{_fmt_reasons(dp)}"
+    if df:
+        line += f"；过滤剔除：{_fmt_reasons(df)}"
+    errs = ledger.get("errors") or []
+    if errs:
+        line += f"；错误 {len(errs)} 条"
+    log(line)
 
 
 def _route_through_relay(streams: list[Stream]) -> tuple[int, int]:
@@ -742,6 +949,21 @@ def _merge_module_report(report: RunReport, prev: dict, module: str) -> None:
     ]
     report.sources = old_sources + report.sources
     report.missing = list(prev.get("missing") or []) + report.missing
+    # 分模块台账：只换目标模块那一份，其它模块沿用上一轮
+    prev_mods = [
+        row for row in (prev.get("modules") or [])
+        if isinstance(row, dict) and str(row.get("name") or "")
+    ]
+    new_mods = [row for row in (report.modules or []) if isinstance(row, dict)]
+    new_names = {str(row.get("name") or "") for row in new_mods}
+    merged: list[dict] = []
+    for row in prev_mods:
+        name = str(row.get("name") or "")
+        if name == module or name in new_names:
+            continue
+        merged.append(row)
+    merged.extend(new_mods)
+    report.modules = merged
 
 
 def run_update(settings: Settings, log: Logger | None = None, *, only_module: str = "") -> RunReport:
@@ -802,11 +1024,40 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
     if not collectors:
         log("! 没有启用的采集源，请检查 config/sources.toml")
         return report
+    # 同一模块的采集器排在一起：日志、台账、预算都按模块成段，不交错
+    collectors = _order_collectors(collectors)
 
     raw_streams, source_stats = _collect(settings, collectors, log)
     report.sources = source_stats
     report.collected = len(raw_streams)
+
+    # 分模块台账：每个展示模块一本账，从采集一直记到产出频道
+    ledgers: dict[str, dict] = {}
+    module_names: list[str] = []
+
+    def _ledger(name: str) -> dict:
+        if name not in ledgers:
+            ledgers[name] = _new_ledger(name)
+            module_names.append(name)
+        return ledgers[name]
+
+    for row in source_stats:
+        mod = str(row.get("module") or display_module(str(row.get("name") or "")))
+        L = _ledger(mod)
+        L["collectors"].append(
+            {k: row.get(k) for k in ("name", "type", "count", "elapsed", "error")}
+        )
+        if row.get("error"):
+            L["errors"].append(f"{row.get('name')}：{row.get('error')}")
+        for note in row.get("notes") or []:
+            if str(note).strip():
+                L["notes"].append(str(note))
+    for s in raw_streams:
+        _ledger(display_module(s.source))["collected"] += 1
+    module_names[:] = _order_modules(module_names)
+
     if not raw_streams:
+        report.modules = [ledgers[m] for m in module_names if m in ledgers]
         report.published = _previous_published(settings)
         if only_module:
             # 目标模块一条都没采到：列表不覆盖（其它模块原样在盘上），
@@ -825,10 +1076,17 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
 
     streams = _dedupe(raw_streams)
     report.collected = len(streams)
+    for s in streams:
+        _ledger(display_module(s.source))["deduped"] += 1
+    for L in ledgers.values():
+        L["duplicates"] = max(0, int(L["collected"]) - int(L["deduped"]))
     log(f"[去重] {len(raw_streams)} → {len(streams)} 条")
 
     matcher = ChannelMatcher(template)
-    _assign_all(streams, matcher, log)
+    matched_by: dict[str, int] = {}
+    _assign_all(streams, matcher, log, matched_by)
+    for m, n in matched_by.items():
+        _ledger(m)["matched"] = n
 
     # 模块模式下所有采集到的流都是输出候选，不再按模板裁掉「没写过名字的台」。
     candidates = streams
@@ -840,7 +1098,8 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
             retries=1,  # 探测阶段不做重试，靠并发量换速度
             proxy=settings.proxy,
         )
-        _probe_candidates(candidates, client, settings, log)
+        # 按模块顺序逐个探测，每个模块一份自己的预算（小源不会被大源挤掉）
+        _probe_by_module(candidates, client, settings, log, module_names, ledgers)
     else:
         for s in candidates:
             s.ok = True
@@ -855,6 +1114,23 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
     history.apply(candidates, book)
     alive = _filter([s for s in candidates], settings)
     report.alive = len(alive)
+
+    # 探测/过滤结果按模块记账：失败原因按类归并，和「未探测」区分开
+    for s in candidates:
+        L = _ledger(display_module(s.source))
+        L["probed"] += 1
+        if s.ok:
+            L["probe_ok"] += 1
+            reason = _filter_reason(s, settings)
+            if reason:
+                d = L["dropped_filter"]
+                d[reason] = d.get(reason, 0) + 1
+        else:
+            key = _probe_reason(s.error)
+            d = L["dropped_probe"]
+            d[key] = d.get(key, 0) + 1
+    for s in alive:
+        _ledger(display_module(s.source))["alive"] += 1
 
     # 只记真的探测过的条目：官方源失败多半是出口被限流，记进账本会把它自己
     # 打成低分（history.record 内部已跳过 trusted）。
@@ -883,10 +1159,25 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
     # 按源条目分组输出：每个模块一个 group，模块内同名频道的多条线路聚在一起
     # 走同一条频道级地址，点播失败时只在这个模块内部换线，不串到别的模块。
     channels = _module_channels(alive, settings.max_per_channel, log, template=template)
+    for ch in channels:
+        _ledger(display_module(ch.group))["channels"] += 1
     _carry_over(settings, channels, log)
     # 统计先按「本轮新采到的」记，增量模式下面再和上一轮合并成面板要的全局数
     report.channels_total = len(channels)
     report.channels_matched = len([c for c in channels if c.streams])
+
+    # 每个模块一条收尾汇总（日志按模块成段），台账写进 report.modules
+    for m in module_names:
+        L = ledgers.get(m)
+        if not L:
+            continue
+        L["elapsed"] = round(
+            sum(float(c.get("elapsed") or 0) for c in L["collectors"])
+            + float(L.get("probe_elapsed") or 0),
+            2,
+        )
+        _log_module_summary(L, log)
+    report.modules = [ledgers[m] for m in module_names if m in ledgers]
 
     prev_report: dict = {}
     if only_module:
