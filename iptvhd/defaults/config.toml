@@ -137,3 +137,15 @@ hidden = []
 # 开启后作为「少儿频道」分组出现在同一条订阅地址里，不需要第二条地址。
 enabled = true
 cartoons = true             # 第三方动画轮播（海绵宝宝等），内容由上游决定
+
+[pes]
+# 「聚合源-优选IP」：从第三方源服务 iptvs.pes.im 的扫描 host 池里挑本机可用的
+# 几台并入「第三方聚合源」。这批 host 是全网扫描到的各地运营商网关，不是公开
+# 授权源，可用率约一成、生命周期短，所以默认关闭，面板「第三方聚合源 · 配置」
+# 里开启后才会采集。这里只调参数，开关以面板为准（面板 > HDIPTV_PES_ENABLED > 这里）。
+enabled = false
+top_n = 3                   # 每种类型（txiptv/zhgxtv/jsmpeg/hsmdtv）取速率前几台
+scan_per_type = 24          # 每种类型抽样粗筛多少个 host（按 org 轮转）
+timeout = 6.0               # 单个请求超时（秒），粗筛阶段限制每个 host 的总耗时
+conc = 8                    # 粗筛并发数
+min_speed = 0.0             # 粗筛最低速率（MB/s），0 = 只要能出流

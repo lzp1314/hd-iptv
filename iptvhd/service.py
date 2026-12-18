@@ -1024,6 +1024,8 @@ class State:
             # 少儿频道模块的开关（主开关 + 动画轮播子开关）
             "kids_enabled": s.kids_enabled,
             "kids_cartoons": s.kids_cartoons,
+            # 「聚合源-优选IP」扫描源开关（默认关，面板开启）
+            "pes_enabled": s.pes_enabled,
         }
 
     def set_hidden(self, names: list[str], hidden: bool) -> list[str]:

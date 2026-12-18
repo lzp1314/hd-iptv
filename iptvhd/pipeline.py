@@ -95,6 +95,26 @@ def load_sources(settings: Settings, log: Logger | None = None) -> list[dict]:
             }
         )
 
+    # 「聚合源-优选IP」：iptvs.pes.im 扫描源池，默认关闭，面板开启后才注入。
+    # 和咪咕一样走配置注入而不是写进 sources.toml，老用户那份旧配置不用迁移；
+    # 关掉时完全不注入，不会多出任何网络请求。参数在 config.toml 的 [pes] 段调。
+    if (
+        settings.pes_enabled
+        and not settings.module_disabled("聚合源-优选IP")
+        and not any(str(x.get("type", "")).lower() == "pes" for x in sources)
+    ):
+        sources.append({
+            "name": "聚合源-优选IP",
+            "type": "pes",
+            "enabled": True,
+            "url": str(settings.get("pes", "url", "") or ""),
+            "top_n": settings.get("pes", "top_n", 3),
+            "scan_per_type": settings.get("pes", "scan_per_type", 24),
+            "timeout": settings.get("pes", "timeout", 6.0),
+            "conc": settings.get("pes", "conc", 8),
+            "min_speed": settings.get("pes", "min_speed", 0.0),
+        })
+
     # 少儿频道：独立采集源，跟央视频 / 咪咕 / 聚合源的开关互不影响。
     # 镜像直接复用现有列表的配置（用户改过 mirrors 也跟得上）；三路采集里
     # CCTV-14 和咪咕少儿分类不需要镜像，所以这里为空也不影响少儿组出台。

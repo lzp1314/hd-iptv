@@ -328,6 +328,21 @@
           </div>
           <p class="hint result" id="yspNote" hidden></p>
         </div>
+        <div id="pesConfig" class="module-config" hidden>
+          <div class="module-config-head">
+            <h3>聚合源-优选IP · 扫描源</h3>
+            <span class="hint">从第三方源服务 iptvs.pes.im 的扫描列表里挑本机可用的几台服务器，并入「第三方聚合源」，和现有聚合线路一起探测、去重、择优。默认关闭。</span>
+          </div>
+          <div class="form">
+            <label class="chk"><input id="setPesEnabled" type="checkbox"> 启用「聚合源-优选IP」（默认关闭）
+              <span class="hint">开启后每轮更新多花约 1~2 分钟：每类抽样并发粗筛 host（单台超时 6 秒），每类按速率取前 3 台，再抓完整频道表交给管线统一探测、过滤、去重、排序。这批 host 是全网扫描到的各地运营商网关，不是公开授权源，可用率约一成、随时可能失效；不需要或介意合规风险就别开。开启后还要打开「第三方聚合源」模块开关并点一次「更新此源」才会采集。</span>
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btnPesSave" class="btn primary" type="button">保存优选IP设置</button>
+          </div>
+          <p class="hint" id="pesNote" hidden></p>
+        </div>
         <div id="miguConfig" class="module-config" hidden>
           <div class="module-config-head">
             <h3>咪咕视频 · 账号与画质</h3>

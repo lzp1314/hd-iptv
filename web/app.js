@@ -436,6 +436,7 @@ function fillSettings(s) {
   // 缺省视为开：缺这个字段的老部署按推荐值勾上
   if ($("setYspRelay")) $("setYspRelay").checked = s.ysp_relay !== false;
   if ($("setYspPlain")) $("setYspPlain").checked = s.ysp_plain !== false;
+  if ($("setPesEnabled")) $("setPesEnabled").checked = s.pes_enabled === true;
   if ($("setPublicUrl")) $("setPublicUrl").value = s.public_url || "";
   // 台标基地址：留空 = 跟对外地址走。飞牛影视需要填公网 https 域名。
   if ($("setLogoBase")) $("setLogoBase").value = s.logo_base || "";
@@ -712,12 +713,16 @@ function openModuleModal(name) {
   const other = $("moduleOtherConfig");
   const isMigu = name === "咪咕视频";
   const isYsp = name === "央视频";
+  const isPes = name === "第三方聚合源";
   if (miguCfg) miguCfg.hidden = !isMigu;
   if ($("yspConfig")) $("yspConfig").hidden = !isYsp;
   if ($("yspNote")) $("yspNote").hidden = true;
+  if ($("pesConfig")) $("pesConfig").hidden = !isPes;
+  if ($("pesNote")) $("pesNote").hidden = true;
+  if ($("setPesEnabled")) $("setPesEnabled").checked = !!(settings && settings.pes_enabled === true);
   if (other) {
-    other.hidden = isMigu;
-    if (!isMigu) other.textContent = MODULE_INFO[name] || "这个模块没有单独配置项，开关即可控制是否参与。";
+    other.hidden = isMigu || isPes;
+    if (!isMigu && !isPes) other.textContent = MODULE_INFO[name] || "这个模块没有单独配置项，开关即可控制是否参与。";
   }
   modal.hidden = false;
 }
@@ -761,6 +766,12 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
     payload = {
       ysp_relay: $("setYspRelay") ? $("setYspRelay").checked : true,
       ysp_plain: $("setYspPlain") ? $("setYspPlain").checked : true,
+    };
+  }
+  // 「聚合源-优选IP」扫描源开关：只提交这一项，不碰别的模块表单
+  if (btnId === "btnPesSave") {
+    payload = {
+      pes_enabled: $("setPesEnabled") ? $("setPesEnabled").checked : false,
     };
   }
   // 模块开关只在「源数据与订阅地址」页保存时提交，别的页不碰它。
@@ -856,6 +867,17 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
           : on
             ? "已保存：央视频分片由播放器直连 CDN，按 http 下发。若播放器报错或卡顿，建议重新打开「经本机转发」。"
             : "已保存：央视频分片由播放器直连 CDN，按 https 下发。下次点播生效。";
+      }
+      fillSettings(st);
+    } else if (btnId === "btnPesSave") {
+      const st = d.settings || {};
+      const on = st.pes_enabled === true;
+      const pn = $("pesNote");
+      if (pn) {
+        pn.hidden = false;
+        pn.textContent = on
+          ? "已保存：聚合源-优选IP 已开启。请确认「第三方聚合源」模块开关是打开的，再回卡片点一次「更新此源」开始采集。"
+          : "已保存：聚合源-优选IP 已关闭。下一轮更新不再抓取它，已采集的线路按「第三方聚合源」模块开关正常保留或过滤。";
       }
       fillSettings(st);
     } else if (btnId === "btnMiguSave") {
@@ -2071,6 +2093,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if ($("btnMiguSave")) $("btnMiguSave").addEventListener("click", () => saveSettings("btnMiguSave", "miguNote"));
   if ($("btnIpModeSave")) $("btnIpModeSave").addEventListener("click", () => saveSettings("btnIpModeSave", "ipModeNote"));
   if ($("btnYspSave")) $("btnYspSave").addEventListener("click", () => saveSettings("btnYspSave", "yspNote"));
+  if ($("btnPesSave")) $("btnPesSave").addEventListener("click", () => saveSettings("btnPesSave", "pesNote"));
   if ($("btnModuleSave")) $("btnModuleSave").addEventListener("click", () => saveSettings("btnModuleSave", "moduleNote"));
   // 飞牛台标开关：勾上就立刻存，不再要求去点「保存配置」——它是这一栏的独立
   // 开关，用户不会想到还要跑到上面点保存；只提交这一项，不碰别的表单控件。

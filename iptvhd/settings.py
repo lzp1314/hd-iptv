@@ -34,7 +34,7 @@ _FALSE_WORDS = {"0", "false", "off", "no", "关", "关闭", ""}
 # 官方直连并入运营商官方源：两者都是国内官方 CDN 的直连地址，用户没必要分开管。
 BUILTIN_MODULES: dict[str, tuple[str, ...]] = {
     "运营商官方源": ("运营商官方源", "官方直连", "移动IPTV-本省专用", "本省自动源"),
-    "第三方聚合源": ("聚合源-多线路", "聚合源-公开转播", "聚合源-精简线路"),
+    "第三方聚合源": ("聚合源-多线路", "聚合源-公开转播", "聚合源-精简线路", "聚合源-优选IP"),
     "央视频": ("综合频道", "央视官方"),
     "咪咕视频": ("咪咕视频",),
 }
@@ -336,6 +336,9 @@ def coerce_panel(raw: dict) -> dict:
             out[key] = as_bool(value)
         elif key in ("kids_enabled", "kids_cartoons"):
             # 少儿模块：主开关 + 动画轮播子开关。都缺省视为开。
+            out[key] = as_bool(value)
+        elif key == "pes_enabled":
+            # 「聚合源-优选IP」扫描源开关。默认关，由用户在面板手动开启。
             out[key] = as_bool(value)
         elif key == "migu_user_id":
             # 留空 = 清空账号（连同令牌一起，见 apply_settings）
@@ -968,6 +971,22 @@ class Settings:
         if raw is not None and str(raw).strip():
             return as_bool(raw)
         return as_bool(self.get("migu", "enabled", True))
+
+    @property
+    def pes_enabled(self) -> bool:
+        """「聚合源-优选IP」（iptvs.pes.im 扫描源池）是否启用。
+
+        默认关：这批 host 是全网扫描到的野生源，不是公开授权源，可用率约一成，
+        每轮更新还会多 1~2 分钟。由用户在面板「第三方聚合源 · 配置」里手动开启。
+        优先级：面板 > HDIPTV_PES_ENABLED > [pes] enabled > 默认关。
+        """
+        panel = self.panel_get("pes_enabled")
+        if panel is not None:
+            return as_bool(panel)
+        raw = os.environ.get("HDIPTV_PES_ENABLED")
+        if raw is not None and str(raw).strip():
+            return as_bool(raw)
+        return as_bool(self.get("pes", "enabled", False))
 
     def _kids_value(self, panel_key: str, env_key: str, section_key: str, default: bool):
         panel = self.panel_get(panel_key)

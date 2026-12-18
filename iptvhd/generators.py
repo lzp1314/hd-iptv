@@ -42,6 +42,7 @@ from urllib.parse import urlencode, urlsplit
 from .collectors import Collector
 from .models import Stream
 from .net import HttpClient
+from .pes import PesCollector
 
 
 # --------------------------------------------------------------------------- #
@@ -606,6 +607,7 @@ GENERATORS = {
     TemplateCollector.kind: TemplateCollector,
     MiguCollector.kind: MiguCollector,
     KidsCollector.kind: KidsCollector,
+    PesCollector.kind: PesCollector,
 }
 
 __all__ = [
@@ -616,4 +618,5 @@ __all__ = [
     "TemplateCollector",
     "MiguCollector",
     "KidsCollector",
+    "PesCollector",
 ]
