@@ -1932,7 +1932,7 @@ async function saveCustomSources(list, okText) {
     if (d.error) throw new Error(d.error);
     customSources = Array.isArray(d.sources) ? d.sources : list;
     renderCustomSources();
-    customNote(`${okText || "已保存"}。点一次「立即更新源」，订阅里才会出现新分组。`);
+    customNote(`${okText || "已保存"}。停用或删除即时生效；新增或改地址需点一次「立即更新源」，订阅里才会出现新分组。`);
   } catch (e) {
     customNote(`保存失败：${e.message}`, true);
   }

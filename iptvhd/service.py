@@ -325,6 +325,8 @@ def _channels_from_result(result: dict) -> list[Channel]:
                     # 自定义源：直连标记决定 _play_url 用原地址还是 /live/<slug>
                     custom=bool(item.get("custom")),
                     direct=bool(item.get("direct")),
+                    # 源名用于判断这条自定义流所属的自定义源是否仍启用
+                    source=str(item.get("source") or ""),
                 )
             )
         name = str(row.get("name") or "")
@@ -514,12 +516,76 @@ def _module_disabled_names(settings: Settings) -> set[str]:
     return names
 
 
-def _module_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
-    """订阅输出按启用的模块过滤：关掉的分组立刻消失，不用重新采集。"""
-    disabled = _module_disabled_names(settings)
-    if not disabled:
+def _enabled_custom_names(settings: Settings) -> set[str] | None:
+    """当前启用的自定义源名集合；读取失败返回 None（宁可不滤，也不误伤）。
+
+    停用/删除自定义源只改 ``custom_sources.json``，上一轮结果里还留着它的台。
+    输出层拿这份集合把停用/已删除的自定义源线路摘掉，才能立刻生效。
+    """
+    try:
+        from . import custom as custom_store
+
+        items = custom_store.load(settings)
+    except Exception:  # noqa: BLE001 - 坏文件不能让整个面板打不开
+        return None
+    return {x.name for x in items if x.enabled}
+
+
+def _custom_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
+    """自定义源停用/删除立即生效：摘掉上一轮结果里残留的该源线路。
+
+    按每条流的 ``custom`` 标记 + ``source`` 判断，只动自定义源，内置模块不受影响；
+    若自定义源与内置模块同名混在同一分组里，也只摘自定义那几条。
+    """
+    enabled = _enabled_custom_names(settings)
+    if enabled is None:
         return channels
-    return [c for c in channels if display_module(c.group) not in disabled]
+    out: list[Channel] = []
+    for ch in channels:
+        if not any(s.custom for s in ch.streams):
+            out.append(ch)
+            continue
+        kept = [s for s in ch.streams if not s.custom or s.source in enabled]
+        if not kept:
+            continue
+        if len(kept) == len(ch.streams):
+            out.append(ch)
+        else:
+            out.append(Channel(name=ch.name, group=ch.group, streams=kept))
+    return out
+
+
+def _row_custom_visible(row: dict, enabled: set[str] | None) -> dict | None:
+    """result.json 行级自定义源过滤，规则与 _custom_visible 一致。
+
+    返回过滤后的行；整行都来自停用/已删除的自定义源时返回 None。
+    """
+    if enabled is None:
+        return row
+    streams = row.get("streams") or []
+    if not any(isinstance(s, dict) and s.get("custom") for s in streams):
+        return row
+    kept = [
+        s for s in streams
+        if not (isinstance(s, dict) and s.get("custom"))
+        or str(s.get("source") or "") in enabled
+    ]
+    if len(kept) == len(streams):
+        return row
+    if not kept:
+        return None
+    return dict(row, streams=kept)
+
+
+def _module_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
+    """订阅输出按启用的模块过滤：关掉的分组立刻消失，不用重新采集。
+
+    同时摘掉停用/已删除自定义源的残留线路（_custom_visible）。
+    """
+    disabled = _module_disabled_names(settings)
+    if disabled:
+        channels = [c for c in channels if display_module(c.group) not in disabled]
+    return _custom_visible(channels, settings)
 
 
 def _kids_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
@@ -557,6 +623,7 @@ def _visible_stats(result: dict, settings: Settings) -> dict:
     """
     hidden = set(settings.hidden)
     disabled = _module_disabled_names(settings)
+    custom_enabled = _enabled_custom_names(settings)
     channels = 0
     streams_count = 0
     grades: dict[str, int] = {}
@@ -566,6 +633,9 @@ def _visible_stats(result: dict, settings: Settings) -> dict:
         if not _row_module_visible(row, disabled):
             continue
         if not _row_kids_visible(row, settings):
+            continue
+        row = _row_custom_visible(row, custom_enabled)
+        if row is None:
             continue
         streams = [
             s for s in (row.get("streams") or [])
@@ -1633,9 +1703,17 @@ def make_handler(state: State):
                     self._json({"error": "结果尚未生成，请先更新一次"}, 404)
                     return
                 hidden = set(settings.hidden)
+                custom_enabled = _enabled_custom_names(settings)
+                rows = []
+                for c in result.get("channels", []) or []:
+                    if c.get("name") in hidden:
+                        continue
+                    row = _row_custom_visible(c, custom_enabled)
+                    if row is not None:
+                        rows.append(row)
+                result = dict(result, channels=rows)
                 if hidden:
-                    rows = [c for c in result.get("channels", []) or [] if c.get("name") not in hidden]
-                    result = dict(result, channels=rows, hidden=sorted(hidden))
+                    result["hidden"] = sorted(hidden)
                 self._json(result)
             elif path == "/epg.xml":
                 self._epg()
@@ -1734,13 +1812,19 @@ def make_handler(state: State):
                 result = load_result(settings) or {}
                 hidden = set(settings.hidden)
                 disabled = _module_disabled_names(settings)
-                rows = [
-                    dict(row, hidden=row.get("name") in hidden)
-                    for row in (result.get("channels", []) or [])
+                custom_enabled = _enabled_custom_names(settings)
+                rows = []
+                for row in (result.get("channels", []) or []):
                     # 与订阅一致：关掉的模块整组不返回，面板只显示启用的源
-                    if _row_module_visible(row, disabled)
-                    and _row_kids_visible(row, settings)
-                ]
+                    if not _row_module_visible(row, disabled):
+                        continue
+                    if not _row_kids_visible(row, settings):
+                        continue
+                    # 停用/已删除的自定义源立即消失，不用等下一轮重采
+                    row = _row_custom_visible(row, custom_enabled)
+                    if row is None:
+                        continue
+                    rows.append(dict(row, hidden=row.get("name") in hidden))
                 self._json({
                     "generated_at": result.get("generated_at", ""),
                     "channels": rows,
@@ -1884,6 +1968,8 @@ def make_handler(state: State):
                     return
                 names = "、".join(x.name for x in items) or "（空）"
                 state.log(f"[自定义源] 已保存 {len(items)} 条：{names}")
+                # 停用/删除要在订阅和面板立刻生效；顺手刷新换台预热的邻居映射
+                state._refresh_warm_map()
                 self._json({"ok": True, "sources": [x.to_dict() for x in items]})
             elif path == "/api/custom_sources/test":
                 values = self._body()
