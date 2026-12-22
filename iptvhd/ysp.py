@@ -242,6 +242,11 @@ def family_wait(family: str) -> int:
     return max(0, int(until - time.time() + 0.999)) if until else 0
 
 
+def family_waits() -> dict[str, int]:
+    """两族各自还剩多少秒冷却。面板黄条据此说清是 IPv4、IPv6 还是双限流。"""
+    return {f: family_wait(f) for f in _AUTO_ORDER}
+
+
 def note_family_blocked(family: str) -> None:
     """这一族被 403 拒了：按阶梯（15→30→60 分钟）进冷却。"""
     if family not in _AUTO_ORDER:
@@ -621,15 +626,25 @@ def preferred_family() -> str:
     return _pref_family if _pref_family in _AUTO_ORDER else _AUTO_ORDER[0]
 
 
+def _family_label(family: str) -> str:
+    return {"ipv4": "IPv4", "ipv6": "IPv6"}.get(family, family)
+
+
 def _cooling_message(base_mode: str) -> str:
-    """可用族都在冷却时给一句能看懂的提示（带大约还要等几分钟）。"""
+    """可用族都在冷却时给一句能看懂的提示（说清哪一族、大约还要等几分钟）。"""
     if base_mode in _AUTO_ORDER:
         mins = max(1, (family_wait(base_mode) + 59) // 60)
-        return f"列表 403：{base_mode.upper()} 出口限流冷却中，约 {mins} 分钟后自动重试"
-    waits = [family_wait(f) for f in _AUTO_ORDER if family_wait(f) > 0]
-    wait = min(waits) if waits else 0
-    mins = max(1, (wait + 59) // 60)
-    return f"列表 403：出口地址均在限流冷却中，约 {mins} 分钟后自动重试"
+        return f"列表 403：{_family_label(base_mode)} 出口限流冷却中，约 {mins} 分钟后自动重试"
+    waits = {f: family_wait(f) for f in _AUTO_ORDER if family_wait(f) > 0}
+    if len(waits) >= len(_AUTO_ORDER):
+        v4 = max(1, (waits["ipv4"] + 59) // 60)
+        v6 = max(1, (waits["ipv6"] + 59) // 60)
+        return f"列表 403：IPv4 与 IPv6 双出口均处于限流冷却中，分别约 {v4} 分钟、{v6} 分钟后自动重试"
+    if waits:
+        fam, sec = next(iter(waits.items()))
+        mins = max(1, (sec + 59) // 60)
+        return f"列表 403：{_family_label(fam)} 出口限流冷却中，约 {mins} 分钟后自动重试"
+    return "列表 403：出口地址均在限流冷却中，稍后自动重试"
 
 
 def _is_network_error(msg: str) -> bool:

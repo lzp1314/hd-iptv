@@ -355,9 +355,24 @@ async function loadStatus() {
         return `${Math.round(sec / 86400)} 天前`;
       };
       if (blocked > 0) {
+        // 央视频按族冷却（服务端 family_waits 给出两族各剩多少秒）：
+        // 说清是 IPv4、IPv6 还是两条出口都在限流，别只丢一句「按 IP 限流」。
+        const waits = relay.family_waits || {};
+        const v4 = waits.ipv4 || 0;
+        const v6 = waits.ipv6 || 0;
+        const mins = (sec) => Math.max(1, Math.ceil(sec / 60));
+        let head;
+        if (v4 > 0 && v6 > 0) {
+          head = `IPv4 与 IPv6 双出口限流中（两族都在冷却），分别约 ${mins(v4)} 分钟、${mins(v6)} 分钟后自动重试`;
+        } else if (v4 > 0) {
+          head = `IPv4 出口限流中（IPv6 未受限），约 ${mins(v4)} 分钟后自动重试`;
+        } else if (v6 > 0) {
+          head = `IPv6 出口限流中（IPv4 未受限），约 ${mins(v6)} 分钟后自动重试`;
+        } else {
+          head = `上游正在按 IP 限流（尚未区分到具体地址族），约 ${blocked} 秒内会放慢去要新地址的节奏（避免越要越死）`;
+        }
         showBanner(
-          `上游正在按 IP 限流，约 ${blocked} 秒内会放慢去要新地址的节奏（避免越要越死）。` +
-          "正在播的台会用上一份清单顶住，卡一下会自动接回来；这时候连着切台更容易卡。",
+          `${head}。正在播的台会用上一份清单顶住，卡一下会自动接回来；这时候连着切台更容易卡。`,
           true,
         );
       } else if (failRecent) {

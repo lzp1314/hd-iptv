@@ -18,13 +18,21 @@
 from __future__ import annotations
 
 import json
+import os
 import socket
+import tempfile
+import threading
 import time
 import unittest
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 
 from iptvhd import ysp
 from iptvhd.net import Response
+from iptvhd.service import State, make_handler
+from iptvhd.settings import load_settings
 
 
 def _manifest() -> bytes:
@@ -195,6 +203,86 @@ class ResolveFamilyTest(unittest.TestCase):
         url, _info, _first = self._resolve(ip_mode="auto", attempts=2)
         self.assertIn("fam=ipv6", url)
         self.assertEqual(_Fake.seen, ["info:ipv6", "manifest:ipv6"])
+
+
+class CoolingMessageTest(unittest.TestCase):
+    """限流提示要说清是哪一族：IPv4 / IPv6 / 双出口。"""
+
+    def setUp(self):
+        ysp.reset_deny()
+
+    def tearDown(self):
+        ysp.reset_deny()
+
+    def test_family_waits_reports_both_families(self):
+        waits = ysp.family_waits()
+        self.assertEqual(set(waits), {"ipv4", "ipv6"})
+        self.assertEqual(waits, {"ipv4": 0, "ipv6": 0})
+        ysp.note_family_blocked("ipv4")
+        waits = ysp.family_waits()
+        self.assertGreater(waits["ipv4"], 0)
+        self.assertEqual(waits["ipv6"], 0)
+
+    def test_auto_cooling_message_names_double_family(self):
+        ysp.note_family_blocked("ipv4")
+        ysp.note_family_blocked("ipv6")
+        msg = ysp._cooling_message("auto")
+        self.assertIn("IPv4", msg)
+        self.assertIn("IPv6", msg)
+        self.assertIn("双出口", msg)
+        self.assertIn("分钟", msg)
+
+    def test_strict_cooling_message_names_family(self):
+        ysp.note_family_blocked("ipv6")
+        msg = ysp._cooling_message("ipv6")
+        self.assertIn("IPv6", msg)
+        self.assertIn("限流", msg)
+
+
+class StatusFamilyWaitsTest(unittest.TestCase):
+    """/api/status 的 relay.family_waits：面板黄条据此区分单族与双限流。"""
+
+    def setUp(self):
+        ysp.reset_deny()
+        self.addCleanup(ysp.reset_deny)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "config").mkdir()
+        (self.root / "output").mkdir()
+        os.environ.pop("HDIPTV_SECRET", None)
+        self.addCleanup(os.environ.pop, "HDIPTV_SECRET", None)
+        settings = load_settings(self.root)
+        self.state = State(settings)
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def _waits(self) -> dict:
+        with urllib.request.urlopen(self.base + "/api/status", timeout=5) as r:
+            return json.loads(r.read().decode("utf-8"))["relay"]["family_waits"]
+
+    def test_status_reports_family_waits(self):
+        self.assertEqual(self._waits(), {"ipv4": 0, "ipv6": 0})
+        ysp.note_family_blocked("ipv4")
+        waits = self._waits()
+        self.assertGreater(waits["ipv4"], 0)
+        self.assertEqual(waits["ipv6"], 0)
+        ysp.note_family_blocked("ipv6")
+        waits = self._waits()
+        self.assertGreater(waits["ipv4"], 0)
+        self.assertGreater(waits["ipv6"], 0)
+
+    def test_frontend_banner_uses_family_waits(self):
+        js = (Path(__file__).resolve().parent.parent / "web" / "app.js").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("relay.family_waits", js)
+        self.assertIn("双出口限流中", js)
+        self.assertIn("IPv4 出口限流中", js)
+        self.assertIn("IPv6 出口限流中", js)
 
 
 class RelayYspClientFamilyTest(unittest.TestCase):

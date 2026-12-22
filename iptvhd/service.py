@@ -774,6 +774,13 @@ def _ysp_cooling() -> bool:
     return ysp.denied()
 
 
+def _ysp_family_waits() -> dict[str, int]:
+    """央视频两族各自的冷却剩余秒数；面板黄条据此区分 IPv4 / IPv6 / 双限流。"""
+    from . import ysp
+
+    return ysp.family_waits()
+
+
 def migu_pid(slug: str) -> str:
     """``m:<pid>`` → pid。不是咪咕 slug 返回空串。"""
     return slug[2:] if slug.startswith("m:") and slug[2:].isdigit() else ""
@@ -1842,6 +1849,8 @@ def make_handler(state: State):
                             "stale_served": relay_stats["stale_served"],
                             "throttled": relay_stats.get("throttled", 0),
                             "blocked_for": relay_stats.get("blocked_for", 0),
+                            # 央视频按族冷却剩余秒数：黄条据此说明是 IPv4、IPv6 还是双限流
+                            "family_waits": _ysp_family_waits(),
                             "plays": len(relay_stats["cached"]),
                             # 三台同看时用来看「是不是同一条流」：在播几条、每分钟
                             # 打了几次上游分片。一条流约 15 次/分。
