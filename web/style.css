@@ -897,3 +897,60 @@ footer .mono { font-size: 11.5px; }
   .update-result { max-width: 100%; white-space: normal; }
   .form { grid-template-columns: 1fr; }
 }
+
+/* 进主订阅勾选：采集开关决定采不采，这一项决定进不进主链接（/playlist.m3u、/txt）。
+   取消后模块仍采集，只供右侧「自选订阅」按需选择。 */
+.main-sub-row {
+  display: flex; align-items: center; gap: 6px;
+  margin: 2px 0 6px; font-size: 12px; color: var(--muted); cursor: pointer;
+}
+.main-sub-row input[type="checkbox"],
+.main-sub-inline input[type="checkbox"] {
+  width: 14px; height: 14px; margin: 0; flex: none; cursor: pointer;
+}
+.main-sub-row .hint { font-size: 11px; }
+.main-sub-inline {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  font-size: 11px; color: var(--muted); white-space: nowrap; cursor: pointer;
+}
+.module-row-main {
+  display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; cursor: pointer;
+}
+.custom-row-actions { flex-wrap: wrap; justify-content: flex-end; align-items: center; }
+
+/* 订阅侧栏：自选订阅区（按模块生成独立链接，不影响主订阅） */
+.custom-subs { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.custom-subs-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.custom-subs-head b { font-size: 13px; color: var(--text); }
+.custom-subs-head .hint { font-size: 11px; }
+.custom-sub-editor {
+  margin-top: 8px; padding: 10px; border: 1px solid var(--line);
+  border-radius: 8px; background: #fff;
+}
+.custom-sub-modules { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-bottom: 8px; }
+.custom-sub-module {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 12px; padding: 2px 7px; border: 1px solid var(--line);
+  border-radius: 6px; background: #fbfcfd; cursor: pointer;
+}
+.custom-sub-module input[type="checkbox"] { width: 14px; height: 14px; margin: 0; flex: none; cursor: pointer; }
+.custom-sub-module.is-off { color: var(--muted); opacity: .75; }
+.custom-sub-module em { font-style: normal; font-size: 10px; color: var(--warn); }
+.custom-sub-name-row { display: flex; gap: 6px; margin-bottom: 8px; }
+.custom-sub-name-row input {
+  flex: 1; min-width: 0; padding: 6px 9px; border: 1px solid var(--line);
+  border-radius: 8px; font-size: 12px;
+}
+.custom-sub-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.custom-sub-item {
+  border: 1px solid var(--line); border-radius: 8px; background: #fff; padding: 8px 10px;
+}
+.custom-sub-item-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px;
+}
+.custom-sub-item-head b {
+  font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.custom-sub-actions { display: flex; gap: 6px; flex: none; }
+.custom-sub-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
+.custom-sub-item .url-row { margin-bottom: 0; }

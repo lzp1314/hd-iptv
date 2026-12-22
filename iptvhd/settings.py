@@ -49,6 +49,36 @@ def display_module(source_name: str) -> str:
     return name
 
 
+# 自选订阅链接（/playlist.m3u?mod=...）里模块的短键：内置四个 + 少儿固定，
+# 其余源（自定义源 / 更多源）用 ``x:<名称>``，避免和英文短键撞名。
+MODULE_KEYS: dict[str, str] = {
+    "运营商官方源": "official",
+    "央视频": "ysp",
+    "咪咕视频": "migu",
+    "第三方聚合源": "agg",
+    "少儿频道": "kids",
+}
+KEY_MODULES: dict[str, str] = {v: k for k, v in MODULE_KEYS.items()}
+
+
+def module_token(name: str) -> str:
+    """展示模块名 → 自选订阅 URL 用的 token。"""
+    module = display_module(name) or str(name or "").strip()
+    return MODULE_KEYS.get(module, f"x:{module}")
+
+
+def token_module(token: str) -> str:
+    """自选订阅 token → 展示模块名。认短键，也认 ``x:<名称>`` 与直接写的模块名。"""
+    t = str(token or "").strip()
+    if not t:
+        return ""
+    if t.startswith("x:"):
+        return t[2:].strip()
+    if t in KEY_MODULES:
+        return KEY_MODULES[t]
+    return display_module(t)
+
+
 def module_members(module: str) -> tuple[str, ...]:
     """展示模块名 → 它包含的底层源名；非内置模块返回它自己。"""
     name = str(module or "").strip()
@@ -268,12 +298,64 @@ def clean_secret(value) -> str:
     return text
 
 
+def _clean_custom_subs(value) -> list[dict]:
+    """自选订阅预设：每项 ``{id, name, mods}``。
+
+    只做形状与长度收敛（名称去换行引号、mods 去重、最多 20 组），不校验
+    token 对应的模块此刻是否存在——模块以后增删时，旧预设链接不该被悄悄改掉。
+    """
+    if not isinstance(value, list):
+        return []
+    out: list[dict] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        for ch in ("\r", "\n", '"'):
+            name = name.replace(ch, " ")
+        name = name.strip()[:40]
+        if not name:
+            continue
+        raw_mods = item.get("mods") if isinstance(item.get("mods"), list) else []
+        mods: list[str] = []
+        for tok in raw_mods:
+            t = str(tok or "").strip()[:160]
+            if t and t not in mods:
+                mods.append(t)
+            if len(mods) >= 24:
+                break
+        if not mods:
+            continue
+        pid = str(item.get("id") or "").strip()[:32] or f"p{idx + 1}"
+        base, n = pid, 2
+        while pid in seen_ids:
+            pid = f"{base}-{n}"
+            n += 1
+        seen_ids.add(pid)
+        out.append({"id": pid, "name": name, "mods": mods})
+        if len(out) >= 20:
+            break
+    return out
+
+
 def coerce_panel(raw: dict) -> dict:
     """把面板提交的内容收敛成合法值，非法项直接丢掉。"""
     out: dict = {}
     for key, value in (raw or {}).items():
         if key == "hidden":
             out[key] = clean_names(value)
+        elif key == "main_exclude":
+            # 「不进主订阅」的模块名：采集照常、自选订阅仍可选，只是主链路
+            # （/playlist.m3u、/txt）不输出。缺省/空 = 全部进主订阅（老行为）。
+            raw_list = value if isinstance(value, list) else str(value or "").split(",")
+            out[key] = sorted({
+                display_module(str(x).strip()[:128])
+                for x in raw_list
+                if isinstance(x, str) and x.strip()
+            })
+        elif key == "custom_subs":
+            out[key] = _clean_custom_subs(value)
         elif key == "disabled_modules":
             # 面板关掉的源模块。存名字而不是下标：sources.toml 增删条目后
             # 下标会错位，名字才能稳稳对上同一个模块。
@@ -439,6 +521,26 @@ class Settings:
         if not isinstance(raw, list):
             return []
         return [str(x).strip() for x in raw if str(x).strip()]
+
+    @property
+    def main_exclude(self) -> list[str]:
+        """不进主订阅的模块名（采集照常，仅主链接不输出）。"""
+        raw = self.panel_get("main_exclude")
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def main_included(self, name: str) -> bool:
+        """这个模块/源是否进主订阅。缺省为真（保持旧行为）。"""
+        return display_module(name) not in set(self.main_exclude)
+
+    @property
+    def custom_subs(self) -> list[dict]:
+        """自选订阅预设列表（存 panel.json，面板可增删改）。"""
+        raw = self.panel_get("custom_subs")
+        if not isinstance(raw, list):
+            return []
+        return [dict(x) for x in raw if isinstance(x, dict)]
 
     def module_disabled(self, name: str) -> bool:
         """这个源（或它所属的内置模块）是不是被面板关掉了。

@@ -211,7 +211,8 @@
           模块把 sources.toml 里相关的源归到一组管理：官方直连已并入「运营商官方源」，
           聚合源三条并入「第三方聚合源」，央视频的两条接口并入「央视频」。
           「少儿频道」是独立采集源，开启后自己抓 CCTV-14、咪咕少儿和聚合列表里的少儿台，
-          不依赖其它模块的开关。所有启用的模块都在右侧同一条 M3U 订阅里，开几个就有几个分组。
+          不依赖其它模块的开关。每个模块都有「进主订阅」勾选：勾上就进右侧主 M3U，
+          取消后只采集、不进主订阅，可在右侧「自选订阅」里单独选它生成链接。
         </p>
       </div>
       <aside class="subscribe-aside">
@@ -245,6 +246,33 @@
           <button class="btn" data-copy="subUrlJson">复制</button>
         </div>
         <p class="hint" id="subEpgNote">节目单：等待首轮更新</p>
+
+        <div class="custom-subs" id="customSubsBox">
+          <div class="custom-subs-head">
+            <b>自选订阅</b>
+            <span class="hint">按模块单独生成，不影响主订阅</span>
+          </div>
+          <p class="hint">
+            勾选要包含的模块，自动生成一条独立 M3U 地址；可保存多组预设，每组一条链接互不影响。
+            自选链接只从已采集的数据里挑，不改模块开关和主订阅；隐藏台、停用的自定义源、
+            动画轮播子开关照常生效。模块采集关着时，全量更新后该模块没有数据。
+          </p>
+          <div class="custom-sub-editor" id="customSubEditor">
+            <div class="custom-sub-modules" id="customSubModules"></div>
+            <div class="custom-sub-name-row">
+              <input id="customSubName" maxlength="40" placeholder="给这组起个名字（如：只看少儿）">
+              <button id="btnCustomSubSave" class="btn primary" type="button">保存为预设</button>
+              <button id="btnCustomSubReset" class="btn" type="button" hidden>取消编辑</button>
+            </div>
+            <div class="url-row">
+              <span class="tag">M3U</span>
+              <input id="customSubUrl" readonly value="" placeholder="先勾选上面的模块" title="自选模块订阅地址（M3U）">
+              <button class="btn" type="button" data-copy="customSubUrl">复制</button>
+            </div>
+            <p class="hint result" id="customSubNote" hidden></p>
+          </div>
+          <div id="customSubList" class="custom-sub-list"></div>
+        </div>
 
         <label class="fly-logo-row" title="飞牛影视由它自己的服务端拉台标，且不接内网地址">
           <input id="setFlyLogo" type="checkbox">

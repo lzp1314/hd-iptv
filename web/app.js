@@ -592,6 +592,7 @@ function fillSettings(s) {
         updateBtn = `<button type="button" class="builtin-update" data-update="${esc(name)}">更新此源</button>`;
       }
       const ledTxt = ledgerText(m.ledger);
+      const inMain = m.in_main !== false;
       return `<div class="builtin-module${busy ? " is-updating" : ""}" data-module="${esc(name)}">`
         + `<div class="builtin-head">`
         + `<label class="builtin-toggle">`
@@ -603,6 +604,7 @@ function fillSettings(s) {
         + `<p class="builtin-status ${busy ? "busy" : statusCls}">${esc(statusTxt)}</p>`
         + (ledTxt ? `<p class="hint builtin-ledger" title="${esc(ledTxt)}">${esc(ledTxt)}</p>` : "")
         + (chips ? `<div class="builtin-chips">${chips}</div>` : `<p class="hint">${detail}</p>`)
+        + `<label class="main-sub-row" title="取消后这个模块只采集、不进主订阅，只供自选订阅按需选择；改完点上方「保存配置」生效"><input type="checkbox" class="main-switch"${inMain ? " checked" : ""}> 进主订阅<span class="hint">${inMain ? "" : "取消后只供自选订阅"}</span></label>`
         + `<div class="builtin-actions">`
         + updateBtn
         + `<button type="button" class="builtin-config-btn" data-config="${esc(name)}">配置 ›</button>`
@@ -618,6 +620,7 @@ function fillSettings(s) {
     const kidsCh = kids.channels && typeof kids.channels === "object" ? kids.channels : {};
     const kidsCount = Number(kids.count) || 0;
     const kidsCollected = Number(kids.collected) || 0;
+    const kidsInMain = kids.in_main !== false;
     // 和各模块一样，按分类列出「抓到了哪些台」，家长一眼能看到具体频道名
     const kidCats = catNames(kidsCh);
     const kidChips = kidCats.map((c) => {
@@ -633,7 +636,8 @@ function fillSettings(s) {
     } else if (!kidsOn) {
       kidStatus = `○ 已关闭 · 上次抓到 ${kidsCollected || kidsCount} 个频道`;
     } else if (kidsCount > 0) {
-      kidStatus = `● 正常 · 抓到 ${kidsCount} 个频道 · 主订阅含「少儿频道」分组`;
+      kidStatus = `● 正常 · 抓到 ${kidsCount} 个频道 · `
+        + (kidsInMain ? "主订阅含「少儿频道」分组" : "不进主订阅（仅供自选订阅）");
     } else if (kidsCollected > 0) {
       kidStatus = `● 已开启 · 上次抓到 ${kidsCollected} 条 · 尚未进入列表，点「更新此源」`;
     } else {
@@ -663,6 +667,7 @@ function fillSettings(s) {
       + `<div class="kids-cartoon-row"${kidsOn ? "" : " hidden"}>`
       + `<label class="chk"><input type="checkbox" id="kidsCartoons"${kidsCartoon ? " checked" : ""}>`
       + `包含动画轮播（海绵宝宝等，内容由上游决定）</label></div>`
+      + `<label class="main-sub-row" title="取消后少儿频道只采集、不进主订阅，只供自选订阅按需选择；改完点上方「保存配置」生效"><input type="checkbox" class="main-switch"${kidsInMain ? " checked" : ""}> 进主订阅<span class="hint">${kidsInMain ? "" : "取消后只供自选订阅"}</span></label>`
       + `<div class="builtin-actions">`
       + kidsBtn
       + `<button type="button" class="builtin-config-btn" data-config="少儿频道">配置 ›</button>`
@@ -683,12 +688,14 @@ function fillSettings(s) {
     $("moduleList").innerHTML = others.map((m) => {
       const name = String(m.name || "");
       const led = ledgerShort(m.ledger);
-      return `<label class="module-row" data-module="${esc(name)}">`
-        + `<input type="checkbox" class="module-switch"${m.enabled ? " checked" : ""}>`
-        + `<span class="module-name">${esc(name)}</span>`
+      const inMain = m.in_main !== false;
+      return `<div class="module-row" data-module="${esc(name)}">`
+        + `<label class="module-row-main"><input type="checkbox" class="module-switch"${m.enabled ? " checked" : ""}>`
+        + `<span class="module-name">${esc(name)}</span></label>`
         + `<span class="module-type">${esc(String(m.type || ""))}</span>`
         + (led ? `<span class="module-ledger" title="${esc(ledgerText(m.ledger))}">${esc(led)}</span>` : "")
-        + "</label>";
+        + `<label class="main-sub-inline" title="取消后只采集、不进主订阅，只供自选订阅按需选择；改完点上方「保存配置」生效"><input type="checkbox" class="main-switch"${inMain ? " checked" : ""}> 进主订阅</label>`
+        + "</div>";
     }).join("") || '<p class="hint">没有其它源。</p>';
   }
   // 一条「其它源」都没有时，这个折叠区点开只能看到「没有其它源」，纯噪音，直接收起。
@@ -711,6 +718,19 @@ function fillSettings(s) {
   if ($("setMiguEnabled") && miguBuiltin) {
     $("setMiguEnabled").value = miguBuiltin.enabled ? "1" : "0";
   }
+  // 自定义源卡片的「进主订阅」勾选（卡片不随轮询重建，单独回填）
+  syncCustomMainSwitches(s);
+  // 自选订阅编辑区与预设列表
+  renderCustomSubs();
+}
+
+// 把 panel.json 的 main_exclude 同步到自定义源卡片里的「进主订阅」勾选
+function syncCustomMainSwitches(s) {
+  const excluded = new Set(Array.isArray(s && s.main_exclude) ? s.main_exclude : []);
+  document.querySelectorAll("#customList .module-row[data-module]").forEach((row) => {
+    const sw = row.querySelector(".main-switch");
+    if (sw) sw.checked = !excluded.has(row.dataset.module);
+  });
 }
 
 // 模块「配置 ›」弹窗：每个模块单独看它抓到的频道和自己的配置。
@@ -865,6 +885,11 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
       payload.kids_enabled = $("kidsEnabled").checked;
       payload.kids_cartoons = $("kidsCartoons") ? $("kidsCartoons").checked : true;
     }
+    // 「进主订阅」：取消勾选的模块只采集、不进主订阅（自选订阅仍可选）
+    payload.main_exclude = Array.from(document.querySelectorAll(".main-switch"))
+      .filter((el) => !el.checked)
+      .map((el) => el.closest("[data-module]")?.dataset.module)
+      .filter(Boolean);
   }
   // 地址族三态：只提交当前弹窗模块的这一项，其它表单控件一概不碰。
   if (btnId === "btnIpModeSave") {
@@ -916,9 +941,16 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
       const mods = (cat.builtins || []).concat(cat.others || []);
       const on = mods.filter((m) => m.enabled).map((m) => m.name);
       const off = mods.filter((m) => !m.enabled).map((m) => m.name);
+      const mainOff = [];
+      mods.forEach((m) => { if (m.in_main === false) mainOff.push(m.name); });
+      if (cat.kids && cat.kids.in_main === false) mainOff.push(cat.kids.name);
+      ((cat.custom && cat.custom.items) || []).forEach((m) => {
+        if (m.in_main === false) mainOff.push(m.name);
+      });
       note.textContent = `已保存：启用 ${on.length} 个模块（${on.join("、") || "无"}），`
         + `关闭 ${off.length} 个（${off.join("、") || "无"}）。`
-        + "订阅链接立即按这个组合输出；关掉的模块下一轮也不再采集。";
+        + (mainOff.length ? `不进主订阅：${mainOff.join("、")}（仅供自选订阅）。` : "")
+        + "主订阅与自选订阅链接立即按新设置输出；关掉的模块下一轮也不再采集。";
       fillSettings(st);
     } else if (btnId === "btnIpModeSave") {
       const st = d.settings || {};
@@ -1891,6 +1923,11 @@ function playerErrorText(data) {
 // 源名就是订阅里的分组名。裸流（rtp2http 那类）原样下发、播放器直连，
 // 所以面板只标「直连 / 转发」，不给「播放方式」做 CDN 那种二选——本地源前面没有 CDN。
 let customSources = [];
+// 自选订阅：编辑器里勾选的模块 token、正在编辑的预设 id
+let customSubEditing = "";
+let customSubPick = new Set();
+let customSubModSig = "";
+let customSubPresetSig = "";
 let customModes = [];
 let editingCustomId = "";
 
@@ -1946,6 +1983,7 @@ function renderCustomSources() {
   customSources.forEach((item) => {
     const row = document.createElement("div");
     row.className = "module-row";
+    row.dataset.module = item.name;
 
     const main = document.createElement("div");
     main.className = "custom-row-main";
@@ -1969,7 +2007,7 @@ function renderCustomSources() {
     const toggle = document.createElement("input");
     toggle.type = "checkbox";
     toggle.checked = item.enabled !== false;
-    toggle.title = "关掉后这个分组不再出现在订阅里";
+    toggle.title = "关掉后不再采集这个源，主订阅和自选订阅都不会出现";
     toggle.addEventListener("change", () => {
       const next = customSources.map((x) => (x.id === item.id ? { ...x, enabled: toggle.checked } : x));
       saveCustomSources(next, `已${toggle.checked ? "启用" : "停用"}「${item.name}」`);
@@ -1990,7 +2028,17 @@ function renderCustomSources() {
       saveCustomSources(customSources.filter((x) => x.id !== item.id), `已删除「${item.name}」`);
     });
 
-    actions.append(toggle, edit, del);
+    const excludedNow = new Set(Array.isArray(settings.main_exclude) ? settings.main_exclude : []);
+    const mainToggle = document.createElement("label");
+    mainToggle.className = "main-sub-inline";
+    mainToggle.title = "取消后只采集、不进主订阅，只供自选订阅按需选择；改完点上方「保存配置」生效";
+    const mainSw = document.createElement("input");
+    mainSw.type = "checkbox";
+    mainSw.className = "main-switch";
+    mainSw.checked = !excludedNow.has(item.name);
+    mainToggle.append(mainSw, document.createTextNode(" 进主订阅"));
+
+    actions.append(toggle, mainToggle, edit, del);
     row.append(main, actions);
     box.appendChild(row);
   });
@@ -2057,6 +2105,196 @@ function resetCustomForm(keepNote = false) {
   $("btnCustomCancel").hidden = true;
   // 保存成功后的提示要留着给用户看，所以只有「取消」才清空
   if (!keepNote) customNote("");
+}
+
+// --------------------------------------------------------------------------- //
+// 自选订阅：勾模块 → 生成独立 M3U 链接；可保存多组预设（存 panel.json）
+// --------------------------------------------------------------------------- //
+
+function customSubNote(text, isErr = false) {
+  const el = $("customSubNote");
+  if (!el) return;
+  el.hidden = !text;
+  el.className = `hint result${isErr ? " err" : " ok"}`;
+  el.textContent = text || "";
+}
+
+function newCustomSubId() {
+  return `cs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+// 可供自选订阅挑选的模块清单：内置四个 → 少儿 → 自定义源 → 更多源
+function customSubModules() {
+  const cat = (settings && settings.modules) || {};
+  const out = [];
+  (cat.builtins || []).forEach((m) => {
+    out.push({
+      token: m.key || m.name,
+      name: m.name,
+      collected: !!m.enabled,
+    });
+  });
+  const kids = cat.kids || {};
+  if (kids.name) {
+    out.push({
+      token: kids.key || "kids",
+      name: kids.name,
+      collected: settings.kids_enabled !== false,
+    });
+  }
+  const customItems = (cat.custom && Array.isArray(cat.custom.items)) ? cat.custom.items : [];
+  customItems.forEach((x) => out.push({
+    token: x.key || `x:${x.name}`,
+    name: x.name,
+    collected: !!x.enabled,
+  }));
+  (cat.others || []).forEach((m) => out.push({
+    token: m.key || `x:${m.name}`,
+    name: m.name,
+    collected: !!m.enabled,
+  }));
+  return out;
+}
+
+function customSubLink(tokens) {
+  const list = (tokens || []).filter(Boolean);
+  if (!list.length) return "";
+  const mod = list.map((t) => encodeURIComponent(t)).join(",");
+  return `${base()}/playlist.m3u?mod=${mod}`;
+}
+
+function customSubModName(token) {
+  const hit = customSubModules().find((m) => m.token === token);
+  if (hit) return hit.name;
+  return String(token || "").replace(/^x:/, "");
+}
+
+function updateCustomSubPreview() {
+  const input = $("customSubUrl");
+  if (!input) return;
+  const link = customSubLink(Array.from(customSubPick));
+  if (input.value !== link) input.value = link;
+}
+
+function renderCustomSubs() {
+  if (!$("customSubsBox")) return;
+  const mods = customSubModules();
+  const known = new Set(mods.map((m) => m.token));
+  for (const t of Array.from(customSubPick)) {
+    if (!known.has(t)) customSubPick.delete(t);
+  }
+  const listEl = $("customSubModules");
+  if (listEl) {
+    const sig = JSON.stringify([mods.map((m) => [m.token, m.name, m.collected]), Array.from(customSubPick).sort()]);
+    if (sig !== customSubModSig || !listEl.childElementCount) {
+      customSubModSig = sig;
+      listEl.innerHTML = mods.map((m) => {
+        const checked = customSubPick.has(m.token);
+        const tip = m.collected ? m.name : "采集已关闭：全量更新后这个模块没有数据，先打开模块开关并更新一次";
+        return `<label class="custom-sub-module${m.collected ? "" : " is-off"}" title="${esc(tip)}">`
+          + `<input type="checkbox" class="custom-sub-mod-check" data-token="${esc(m.token)}"${checked ? " checked" : ""}>`
+          + `<span>${esc(m.name)}</span>`
+          + (m.collected ? "" : "<em>未采集</em>")
+          + "</label>";
+      }).join("") || '<p class="hint">还没有可用模块，先更新一次数据。</p>';
+    }
+  }
+  if ($("btnCustomSubSave")) {
+    $("btnCustomSubSave").textContent = customSubEditing ? "保存修改" : "保存为预设";
+  }
+  if ($("btnCustomSubReset")) $("btnCustomSubReset").hidden = !customSubEditing;
+  updateCustomSubPreview();
+  renderCustomSubPresets();
+}
+
+function renderCustomSubPresets() {
+  const box = $("customSubList");
+  if (!box) return;
+  const list = Array.isArray(settings.custom_subs) ? settings.custom_subs : [];
+  const sig = JSON.stringify([list, base()]);
+  if (sig === customSubPresetSig && box.dataset.ready === "1") return;
+  customSubPresetSig = sig;
+  box.dataset.ready = "1";
+  if (!list.length) {
+    box.innerHTML = '<p class="hint">还没有保存预设。勾选模块、起个名字点「保存为预设」，之后直接复制链接即可。</p>';
+    return;
+  }
+  box.innerHTML = list.map((p) => {
+    const link = customSubLink(p.mods || []);
+    const chips = (p.mods || []).map((t) => `<span class="builtin-chip">${esc(customSubModName(t))}</span>`).join("");
+    return `<div class="custom-sub-item" data-id="${esc(p.id)}">`
+      + `<div class="custom-sub-item-head"><b>${esc(p.name)}</b>`
+      + `<span class="custom-sub-actions">`
+      + `<button class="btn" type="button" data-sub-edit="${esc(p.id)}">编辑</button>`
+      + `<button class="btn" type="button" data-sub-del="${esc(p.id)}">删除</button>`
+      + `</span></div>`
+      + (chips ? `<div class="custom-sub-chips">${chips}</div>` : "")
+      + `<div class="url-row"><span class="tag">M3U</span>`
+      + `<input readonly value="${esc(link)}" title="自选订阅地址">`
+      + `<button class="btn" type="button" data-sub-copy="${esc(p.id)}">复制</button>`
+      + `</div></div>`;
+  }).join("");
+}
+
+async function saveCustomSubs(list, okText) {
+  try {
+    const r = await fetch("api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ custom_subs: list }),
+    });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    settings = d.settings || settings;
+    customSubPresetSig = "";
+    customSubNote(okText || "已保存");
+    renderCustomSubs();
+  } catch (e) {
+    customSubNote(`保存失败：${e.message}`, true);
+  }
+}
+
+async function saveCustomSubPreset() {
+  const name = String($("customSubName")?.value || "").trim();
+  const mods = Array.from(customSubPick);
+  if (!mods.length) {
+    customSubNote("先勾选至少一个模块", true);
+    return;
+  }
+  if (!name) {
+    customSubNote("先给这组起个名字（如：只看少儿）", true);
+    return;
+  }
+  const list = (Array.isArray(settings.custom_subs) ? settings.custom_subs : []).map((x) => ({ ...x }));
+  if (customSubEditing) {
+    const idx = list.findIndex((x) => x.id === customSubEditing);
+    if (idx >= 0) list[idx] = { ...list[idx], name, mods };
+    else list.push({ id: newCustomSubId(), name, mods });
+  } else {
+    if (list.some((x) => x.name === name)) {
+      customSubNote("已有同名预设，换个名字，或点它旁边的「编辑」", true);
+      return;
+    }
+    if (list.length >= 20) {
+      customSubNote("最多保存 20 组预设", true);
+      return;
+    }
+    list.push({ id: newCustomSubId(), name, mods });
+  }
+  const wasEditing = !!customSubEditing;
+  await saveCustomSubs(list, wasEditing ? `已更新预设「${name}」` : `已保存预设「${name}」，可直接复制链接`);
+  customSubEditing = "";
+  if ($("customSubName")) $("customSubName").value = "";
+  renderCustomSubs();
+}
+
+function resetCustomSubEditor() {
+  customSubEditing = "";
+  customSubPick = new Set();
+  if ($("customSubName")) $("customSubName").value = "";
+  customSubModSig = "";
+  customSubNote("");
+  renderCustomSubs();
 }
 
 async function submitCustom() {
@@ -2263,6 +2501,64 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
   loadCustomSources();
+  // 自选订阅：勾选 / 保存 / 编辑 / 删除 / 复制
+  if ($("btnCustomSubSave")) $("btnCustomSubSave").addEventListener("click", saveCustomSubPreset);
+  if ($("btnCustomSubReset")) $("btnCustomSubReset").addEventListener("click", resetCustomSubEditor);
+  if ($("customSubModules")) {
+    $("customSubModules").addEventListener("change", (e) => {
+      const cb = e.target.closest(".custom-sub-mod-check");
+      if (!cb) return;
+      if (cb.checked) customSubPick.add(cb.dataset.token);
+      else customSubPick.delete(cb.dataset.token);
+      customSubNote("");
+      updateCustomSubPreview();
+    });
+  }
+  if ($("customSubList")) {
+    $("customSubList").addEventListener("click", async (e) => {
+      const list = Array.isArray(settings.custom_subs) ? settings.custom_subs : [];
+      const copyBtn = e.target.closest("[data-sub-copy]");
+      if (copyBtn) {
+        const p = list.find((x) => x.id === copyBtn.dataset.subCopy);
+        const input = copyBtn.closest(".url-row")?.querySelector("input");
+        if (!p || !input) return;
+        try {
+          await navigator.clipboard.writeText(customSubLink(p.mods || []));
+        } catch {
+          input.select();
+          document.execCommand("copy");
+        }
+        const old = copyBtn.textContent;
+        copyBtn.textContent = "已复制";
+        setTimeout(() => { copyBtn.textContent = old; }, 1200);
+        return;
+      }
+      const editBtn = e.target.closest("[data-sub-edit]");
+      if (editBtn) {
+        const p = list.find((x) => x.id === editBtn.dataset.subEdit);
+        if (!p) return;
+        customSubEditing = p.id;
+        customSubPick = new Set(p.mods || []);
+        if ($("customSubName")) $("customSubName").value = p.name || "";
+        customSubModSig = "";
+        customSubNote(`正在编辑预设「${p.name}」，改完点「保存修改」`);
+        renderCustomSubs();
+        if ($("customSubEditor")) $("customSubEditor").scrollIntoView({ block: "nearest" });
+        return;
+      }
+      const delBtn = e.target.closest("[data-sub-del]");
+      if (delBtn) {
+        const p = list.find((x) => x.id === delBtn.dataset.subDel);
+        if (!p) return;
+        if (!window.confirm(`删除自选订阅预设「${p.name}」？已复制出去的链接仍可用，只是面板里不再显示。`)) return;
+        if (customSubEditing === p.id) {
+          customSubEditing = "";
+          if ($("customSubName")) $("customSubName").value = "";
+        }
+        await saveCustomSubs(list.filter((x) => x.id !== p.id), `已删除预设「${p.name}」`);
+      }
+    });
+  }
   // 模块开关是动态渲染的，用事件委托标脏，避免被轮询覆盖
   if ($("moduleList")) $("moduleList").addEventListener("change", () => { settingsDirty = true; });
   // 内置模块卡片：点「配置 ›」打开该模块的独立弹窗；开关变化标脏。

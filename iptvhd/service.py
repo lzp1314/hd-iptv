@@ -24,7 +24,9 @@ from .relay import (
 )
 from .region import detect
 from .remote_logo import RemoteLogos
-from .settings import Settings, clean_secret, coerce_panel, display_module, write_panel
+from .settings import (
+    Settings, clean_secret, coerce_panel, display_module, module_token, token_module, write_panel,
+)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -454,6 +456,8 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
         collected = sum(int(stats.get(m, {}).get("count") or 0) for m in members)
         builtins.append({
             "name": module,
+            "key": module_token(module),
+            "in_main": settings.main_included(module),
             "members": list(members),
             "types": sorted({str(by_name[m].get("type") or "") for m in present if by_name[m].get("type")}),
             "enabled": enabled,
@@ -472,6 +476,8 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     kids_stats = stats.get(KIDS_MODULE) or {}
     kids = {
         "name": KIDS_MODULE,
+        "key": module_token(KIDS_MODULE),
+        "in_main": settings.main_included(KIDS_MODULE),
         "channels": kids_found["groups"],
         "count": kids_found["total"],
         "collected": int(kids_stats.get("count") or 0) or kids_found["total"],
@@ -490,6 +496,8 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
             continue
         others.append({
             "name": name,
+            "key": module_token(name),
+            "in_main": settings.main_included(name),
             "type": str(item.get("type") or ""),
             "enabled": bool(item.get("enabled", True)),
             "ledger": ledgers.get(display_module(name)),
@@ -505,6 +513,16 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     custom = {
         "count": len(custom_items),
         "enabled": sum(1 for x in custom_items if x.enabled),
+        # 自定义源也参与「进主订阅」勾选和自选订阅：面板要拿到每个源的名字与键
+        "items": [
+            {
+                "name": x.name,
+                "key": module_token(x.name),
+                "in_main": settings.main_included(x.name),
+                "enabled": bool(x.enabled),
+            }
+            for x in custom_items
+        ],
         # 自定义源的台账也带上，卡片上能和内置模块一样显示上次运行结果
         "ledgers": {
             x.name: ledgers.get(x.name)
@@ -661,6 +679,33 @@ def _module_visible(channels: list[Channel], settings: Settings) -> list[Channel
     if disabled:
         channels = [c for c in channels if display_module(c.group) not in disabled]
     return _custom_visible(channels, settings)
+
+
+def _main_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
+    """主订阅可见集：启用的模块 + 少儿轮播子开关 + 去掉「不进主订阅」的模块。
+
+    主链接（/playlist.m3u、/txt）用它；自选订阅不走这里——自选链接按参数
+    从已采集数据里挑模块，不受模块开关和「进主订阅」勾选影响。
+    """
+    channels = _kids_visible(_module_visible(channels, settings), settings)
+    excluded = set(settings.main_exclude)
+    if excluded:
+        channels = [c for c in channels if display_module(c.group) not in excluded]
+    return channels
+
+
+def _mod_tokens(query: str) -> list[str]:
+    """从查询串里读自选订阅的 mod 参数（逗号分隔，逐段 URL 解码）。"""
+    tokens: list[str] = []
+    for part in str(query or "").split("&"):
+        key, sep, value = part.partition("=")
+        if key != "mod" or not sep:
+            continue
+        for raw in value.split(","):
+            tok = unquote(raw).strip()
+            if tok:
+                tokens.append(tok)
+    return tokens
 
 
 def _kids_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
@@ -1091,6 +1136,10 @@ class State:
             "epg_url": s.epg_url,
             "epg_source": s.epg_source,
             "hidden": s.hidden,
+            # 「不进主订阅」名单（采集照常、只供自选订阅）；缺省空 = 全部进主订阅
+            "main_exclude": s.main_exclude,
+            # 自选订阅预设：[{id, name, mods}]，面板下方「自选订阅」区读写
+            "custom_subs": s.custom_subs,
             # 「数据源」页：所有源模块 + 面板关掉的名字（只读，改走 btnModuleSave）
             "modules": _module_catalog(s, result),
             "disabled_modules": s.disabled_modules,
@@ -1189,7 +1238,7 @@ class State:
                 relay_ysp=self.settings.ysp_relay,
                 ysp_ip_mode=self.settings.module_ip_mode("央视频"),
             )
-            if "warm_next" in clean:
+            if "warm_next" in clean or "main_exclude" in clean:
                 # 勾上/取消立刻同步预热映射，不等下一次拉订阅
                 self._refresh_warm_map()
             if "epg_source" in clean:
@@ -1545,10 +1594,43 @@ def make_handler(state: State):
                 return
             # 面板上隐藏掉的台不出现在订阅里（原始数据还在，随时能恢复）
             channels = _visible(channels, settings.hidden)
-            # 关掉的源模块整组摘掉。这一步按请求现做，改开关不用等下一轮更新。
-            channels = _module_visible(channels, settings)
-            # 少儿分组里的动画轮播单独开关；其它模块不受影响。
-            channels = _kids_visible(channels, settings)
+            # 自选订阅：?mod=official,ysp,kids 按所选模块过滤，不改模块开关、
+            # 不改主订阅；只从已采集的数据里挑，停用的自定义源/隐藏台/动画
+            # 轮播子开关照常生效。
+            mod_tokens = _mod_tokens(urlsplit(self.path).query)
+            wanted_mods = [token_module(t) for t in mod_tokens]
+            wanted_mods = [m for m in wanted_mods if m]
+            custom_view = bool(wanted_mods)
+            if custom_view:
+                channels = _custom_visible(channels, settings)
+                channels = _kids_visible(channels, settings)
+                wanted = set(wanted_mods)
+                channels = [c for c in channels if display_module(c.group) in wanted]
+                if not channels:
+                    self._json(
+                        {"error": "自选订阅没有可用频道",
+                         "hint": "所选模块当前没有已采集的频道；如果模块采集开关已关闭，请先打开并更新一次"},
+                        404,
+                    )
+                    return
+            else:
+                # 关掉的源模块整组摘掉。这一步按请求现做，改开关不用等下一轮更新。
+                channels = _module_visible(channels, settings)
+                # 少儿分组里的动画轮播单独开关；其它模块不受影响。
+                channels = _kids_visible(channels, settings)
+                if not kids_only:
+                    excluded = set(settings.main_exclude)
+                    if excluded:
+                        channels = [
+                            c for c in channels if display_module(c.group) not in excluded
+                        ]
+                        if not channels:
+                            self._json(
+                                {"error": "主订阅未包含任何模块",
+                                 "hint": "到面板「源数据与订阅地址」给至少一个模块勾上「进主订阅」，或改用自选订阅链接"},
+                                404,
+                            )
+                            return
 
             display_group = ""
             if kids_only:
@@ -1572,8 +1654,8 @@ def make_handler(state: State):
 
             # 换台预热：把「订阅顺序里的下一个央视频台」交给中转层。只有这里
             # 知道真实顺序（已经按模块分组排好），所以趁拼订阅时顺手刷新。
-            # 少儿派生视图是另一套顺序，不参与。
-            if not kids_only:
+            # 少儿派生视图和自选订阅是另一套顺序，不参与。
+            if not kids_only and not custom_view:
                 state.relay.set_neighbor_map(
                     warm_neighbors(channels) if settings.warm_next else {}
                 )
@@ -1770,14 +1852,11 @@ def make_handler(state: State):
                 self._warm(path[len("/warm/") :])
             elif path in ("/txt", "/playlist.txt", "/result.txt"):
                 result = load_result(settings) or {}
-                channels = _kids_visible(
-                    _module_visible(
-                        _visible(_channels_from_result(result), settings.hidden), settings
-                    ),
-                    settings,
+                channels = _main_visible(
+                    _visible(_channels_from_result(result), settings.hidden), settings
                 )
                 if not channels:
-                    self._json({"error": "结果尚未生成，请先更新一次"}, 404)
+                    self._json({"error": "结果尚未生成，或主订阅未包含任何模块"}, 404)
                     return
                 text, _ = writers.render_txt(channels, relay_base=self._base(),
                                              lines_per_channel=settings.lines_per_channel,
