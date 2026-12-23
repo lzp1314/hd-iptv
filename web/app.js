@@ -1075,6 +1075,7 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
     note.textContent = "保存失败：" + e.message;
   } finally {
     btn.disabled = false;
+    btn.textContent = btnLabel;
   }
   return saveOk;
 }
@@ -2426,7 +2427,6 @@ async function testCustom() {
     customNote(`测试失败：${e.message}`, true);
   } finally {
     btn.disabled = false;
-    btn.textContent = btnLabel;
   }
 }
 
