@@ -40,8 +40,8 @@ class CoerceTest(unittest.TestCase):
         self.assertEqual(coerce_ip_mode("ipv4", "运营商官方源"), "auto")
 
     def test_split_modules_allow_ipv4(self):
-        # 官方直连、本省官方源拆成独立模块后不再继承「仅 IPv6」限制
-        for name in ("官方直连", "本省自动源", "本省官方源"):
+        # 本省官方源、官方直连（已并入第三方聚合源）都允许 ipv4，不受运营商官方源限制
+        for name in ("官方直连", "第三方聚合源", "本省自动源", "本省官方源"):
             self.assertEqual(coerce_ip_mode("ipv4", name), "ipv4")
 
     def test_other_modules_allow_ipv4(self):

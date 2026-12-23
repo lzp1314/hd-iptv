@@ -103,22 +103,24 @@ class TestModuleSettings(unittest.TestCase):
     def test_builtin_module_members_are_folded_into_one_switch(self):
         from iptvhd.settings import BUILTIN_MODULES, display_module, module_members
 
-        # 运营商官方源、官方直连、本省官方源拆成三个独立模块，各管各的
+        # 运营商官方源、本省官方源各自独立；官方直连并入「第三方聚合源」（v0.11.36）
         self.assertEqual(display_module("运营商官方源"), "运营商官方源")
-        self.assertEqual(display_module("官方直连"), "官方直连")
+        self.assertEqual(display_module("官方直连"), "第三方聚合源")
         self.assertEqual(display_module("本省自动源"), "本省官方源")
         self.assertEqual(display_module("本省官方源"), "本省官方源")
         # 移动IPTV-本省专用（默认关闭）不再塞进内置组，留在「更多源」单独开关
         self.assertEqual(display_module("移动IPTV-本省专用"), "移动IPTV-本省专用")
-        # 三个聚合源、央视频两个源仍归并
+        # 四条聚合源 + 官方直连并进第三方聚合源，央视频两个源仍归并
         self.assertEqual(display_module("聚合源-精简线路"), "第三方聚合源")
+        self.assertEqual(display_module("聚合源-多线路"), "第三方聚合源")
         self.assertEqual(display_module("央视官方"), "央视频")
         self.assertEqual(display_module("咪咕视频"), "咪咕视频")
         # 非内置源原样返回
         self.assertEqual(display_module("浙江广电"), "浙江广电")
         self.assertEqual(module_members("运营商官方源"), ("运营商官方源",))
+        self.assertIn("官方直连", module_members("第三方聚合源"))
         self.assertEqual(list(BUILTIN_MODULES), [
-            "运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "第三方聚合源",
+            "运营商官方源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源",
         ])
 
     def test_catalog_exposes_builtins_and_folds_members(self):
@@ -129,21 +131,23 @@ class TestModuleSettings(unittest.TestCase):
         catalog = _module_catalog(project())
         self.assertEqual(
             [b["name"] for b in catalog["builtins"]],
-            ["运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "第三方聚合源"],
+            ["运营商官方源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源"],
         )
         names = {o["name"] for o in catalog["others"]}
         self.assertNotIn("源A", {m for b in catalog["builtins"] for m in b["members"]})
 
     def test_builtin_switch_disables_all_its_members(self):
-        # 关掉展示模块名，它下面所有底层源在采集层都算关；拆出去的两个不受牵连
+        # 关掉展示模块名，它下面所有底层源在采集层都算关；其它模块不受牵连
         s = project(["运营商官方源"])
         self.assertTrue(s.module_disabled("运营商官方源"))
         self.assertFalse(s.module_disabled("官方直连"))
-        self.assertFalse(s.module_disabled("本省官方源"))
         self.assertFalse(s.module_disabled("聚合源-多线路"))
-        # 单独关官方直连 / 本省官方源互不影响
+        self.assertFalse(s.module_disabled("本省官方源"))
+        # 旧配置里关的是原独立模块名「官方直连」：归一到第三方聚合源，整组一起关
         s2 = project(["官方直连"])
         self.assertTrue(s2.module_disabled("官方直连"))
+        self.assertTrue(s2.module_disabled("第三方聚合源"))
+        self.assertTrue(s2.module_disabled("聚合源-多线路"))
         self.assertFalse(s2.module_disabled("运营商官方源"))
         s3 = project(["本省自动源"])
         self.assertTrue(s3.module_disabled("本省官方源"))
@@ -154,7 +158,7 @@ class TestModuleOrder(unittest.TestCase):
     """模块卡片拖拽排序：默认顺序 + panel.json 的 module_order 自定义顺序。"""
 
     DEFAULT = [
-        "运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "少儿频道", "第三方聚合源",
+        "运营商官方源", "央视频", "本省官方源", "咪咕视频", "少儿频道", "第三方聚合源",
     ]
 
     def test_default_order_puts_kids_before_aggregate(self):
@@ -187,17 +191,17 @@ class TestModuleOrder(unittest.TestCase):
         self.assertEqual(s.module_order, [])
         self.assertEqual(_module_catalog(s)["order"], self.DEFAULT)
         self.assertEqual([b["name"] for b in _module_catalog(s)["builtins"]], [
-            "运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "第三方聚合源",
+            "运营商官方源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源",
         ])
         s.panel["module_order"] = ["第三方聚合源", "少儿频道", "央视频", "已不存在的模块"]
         cat = _module_catalog(s)
         # 内置卡片按保存顺序排；少儿频道数据在 catalog["kids"]，不出现在 builtins 里
         self.assertEqual([b["name"] for b in cat["builtins"]], [
-            "第三方聚合源", "央视频", "运营商官方源", "本省官方源", "官方直连", "咪咕视频",
+            "第三方聚合源", "央视频", "运营商官方源", "本省官方源", "咪咕视频",
         ])
         # order 是前端排卡片用的完整顺序（含少儿频道），未知名字被丢掉、没列到的补在后面
         self.assertEqual(cat["order"], [
-            "第三方聚合源", "少儿频道", "央视频", "运营商官方源", "本省官方源", "官方直连", "咪咕视频",
+            "第三方聚合源", "少儿频道", "央视频", "运营商官方源", "本省官方源", "咪咕视频",
         ])
 
     def test_write_panel_persists_order_and_reload_keeps_it(self):

@@ -80,8 +80,8 @@ class TestChannelListModuleFilter(unittest.TestCase):
                          ["CCTV-1", "凤凰卫视"])
 
     def test_disable_underlying_source_name_also_works(self):
-        """旧配置关的是底层源名「聚合源-多线路」，归一到第三方聚合源后同样生效；
-        拆出去的「官方直连」是独立模块，不再连带运营商官方源。"""
+        """旧配置关的是底层源名「聚合源-多线路」或旧独立模块名「官方直连」，
+        两者都归一到第三方聚合源后整组生效，不连带运营商官方源。"""
         self._write_disabled(["官方直连", "聚合源-多线路"])
         self.assertEqual(
             [r["name"] for r in self._channels()], ["央视一套", "CCTV-1"],

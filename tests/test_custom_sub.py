@@ -64,7 +64,9 @@ RESULT = {
 class TestModuleToken(unittest.TestCase):
     def test_builtin_and_kids_short_keys(self):
         self.assertEqual(module_token("运营商官方源"), "official")
-        self.assertEqual(module_token("官方直连"), "direct")
+        # 官方直连已并入第三方聚合源，短键统一为 agg
+        self.assertEqual(module_token("官方直连"), "agg")
+        self.assertEqual(module_token("第三方聚合源"), "agg")
         self.assertEqual(module_token("本省官方源"), "local")
         self.assertEqual(module_token("本省自动源"), "local")
         self.assertEqual(module_token("央视频"), "ysp")
@@ -75,7 +77,10 @@ class TestModuleToken(unittest.TestCase):
 
     def test_token_to_module(self):
         self.assertEqual(token_module("official"), "运营商官方源")
-        self.assertEqual(token_module("direct"), "官方直连")
+        # direct 是旧「官方直连」的短键，保留为别名：旧预设照旧可用，落到聚合源整组
+        self.assertEqual(token_module("direct"), "第三方聚合源")
+        self.assertEqual(token_module("agg"), "第三方聚合源")
+        self.assertEqual(token_module("官方直连"), "第三方聚合源")
         self.assertEqual(token_module("local"), "本省官方源")
         self.assertEqual(token_module("kids"), "少儿频道")
         self.assertEqual(token_module("x:浙江广电"), "浙江广电")
@@ -86,8 +91,9 @@ class TestModuleToken(unittest.TestCase):
 
 class TestPanelCoerce(unittest.TestCase):
     def test_main_exclude_cleaned_and_normalized(self):
-        out = coerce_panel({"main_exclude": ["官方直连", " 少儿频道 ", "", 42, "少儿频道"]})
-        self.assertEqual(out["main_exclude"], ["官方直连", "少儿频道"])
+        # 旧名「官方直连」/ 底层源名「聚合源-多线路」都归一到第三方聚合源
+        out = coerce_panel({"main_exclude": ["聚合源-多线路", " 少儿频道 ", "", 42, "少儿频道"]})
+        self.assertEqual(out["main_exclude"], ["少儿频道", "第三方聚合源"])
         self.assertEqual(coerce_panel({"main_exclude": []})["main_exclude"], [])
 
     def test_custom_subs_cleaned(self):
@@ -204,7 +210,9 @@ class TestCustomSubscriptionHttp(unittest.TestCase):
         self.assertNotIn("CCTV-14", text)
         code, text = self._m3u("?sub=p2")
         self.assertEqual(code, 200)
-        self.assertIn("CCTV-2", text)       # 官方直连
+        # p2 里 direct 是旧「官方直连」短键，现在落到第三方聚合源整组；
+        # 结果文件里那条旧 group「官方直连」也归一后照常输出
+        self.assertIn("CCTV-2", text)
         self.assertIn("浙江卫视", text)      # 本省官方源
         self.assertNotIn("CCTV-14", text)
         # 旧预设里直接写中文模块名也认
@@ -367,7 +375,8 @@ class TestCustomSubscriptionHttp(unittest.TestCase):
         cat = json.loads(body)["settings"]["modules"]
         keys = {b["name"]: b["key"] for b in cat["builtins"]}
         self.assertEqual(keys["运营商官方源"], "official")
-        self.assertEqual(keys["官方直连"], "direct")
+        self.assertEqual(keys["第三方聚合源"], "agg")
+        self.assertNotIn("官方直连", keys)   # 已并入第三方聚合源，不再单列卡片
         self.assertEqual(keys["本省官方源"], "local")
         self.assertEqual(keys["央视频"], "ysp")
         self.assertFalse(cat["kids"]["in_main"])
