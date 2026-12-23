@@ -298,6 +298,35 @@ def clean_secret(value) -> str:
     return text
 
 
+def _clean_times(value) -> list[str]:
+    """时刻列表（``"HH:MM"``，面板上「时 : 分」两个输入框，可填多个）。
+
+    宽容一点收：列表/逗号串都行，元素认 ``"03:00"``、``"3:30"``、``"3"``（默认 0 分）、
+    整数 3；中文冒号也认。非法项、越界值直接丢掉，输出去重升序的 ``"HH:MM"``。
+    """
+    if isinstance(value, list):
+        raw = value
+    else:
+        raw = str(value or "").replace("，", ",").split(",")
+    parsed: set[tuple[int, int]] = set()
+    for item in raw:
+        if isinstance(item, bool) or item is None:
+            continue
+        text = str(item).strip().replace("：", ":")
+        if not text:
+            continue
+        parts = text.split(":")
+        try:
+            hour = int(parts[0].strip())
+            tail = parts[1].strip() if len(parts) > 1 else ""
+            minute = int(tail) if tail else 0
+        except ValueError:
+            continue
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            parsed.add((hour, minute))
+    return [f"{h:02d}:{m:02d}" for h, m in sorted(parsed)]
+
+
 def _clean_custom_subs(value) -> list[dict]:
     """自选订阅预设：每项 ``{id, name, mods}``。
 
@@ -356,6 +385,10 @@ def coerce_panel(raw: dict) -> dict:
             })
         elif key == "custom_subs":
             out[key] = _clean_custom_subs(value)
+        elif key in ("ysp_times", "measure_times"):
+            # 央视频独立更新时刻 / 抽测时刻（"HH:MM" 列表）。空列表是合法值：
+            # ysp_times 空 = 跟随全局全量；measure_times 空 = 关闭抽测。
+            out[key] = _clean_times(value)
         elif key == "disabled_modules":
             # 面板关掉的源模块。存名字而不是下标：sources.toml 增删条目后
             # 下标会错位，名字才能稳稳对上同一个模块。
@@ -541,6 +574,28 @@ class Settings:
         if not isinstance(raw, list):
             return []
         return [dict(x) for x in raw if isinstance(x, dict)]
+
+    @property
+    def ysp_times(self) -> list[str]:
+        """央视频独立更新时刻（``"HH:MM"`` 列表）。空 = 不独立，跟随全局全量更新。"""
+        return _clean_times(self.panel_get("ysp_times"))
+
+    @property
+    def ysp_independent(self) -> bool:
+        """央视频是否按独立时刻更新。开了之后全量更新不再重采央视频。"""
+        return bool(self.ysp_times)
+
+    @property
+    def measure_times(self) -> list[str]:
+        """真实抽测时刻（``"HH:MM"`` 列表）。空 = 关闭抽测。
+
+        面板没存过这一项时（老配置/升级上来的）默认每天 02:00 抽一次，
+        用来替代旧版「每 4 轮抽一次」——那个会在白天更新时把央视频打到 403。
+        """
+        raw = self.panel_get("measure_times")
+        if raw is None:
+            return ["02:00"]
+        return _clean_times(raw)
 
     def module_disabled(self, name: str) -> bool:
         """这个源（或它所属的内置模块）是不是被面板关掉了。

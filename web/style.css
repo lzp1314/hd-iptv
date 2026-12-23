@@ -954,3 +954,30 @@ footer .mono { font-size: 11.5px; }
 .custom-sub-actions { display: flex; gap: 6px; flex: none; }
 .custom-sub-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 6px; }
 .custom-sub-item .url-row { margin-bottom: 0; }
+
+
+/* 时刻行（运行设置 → 央视频独立更新 / 抽测时刻）：「时 : 分」两个输入框，可加多行 */
+.time-field {
+  grid-column: 1 / -1;
+  display: flex; flex-direction: column; gap: 6px; margin-bottom: 2px;
+}
+.time-title { font-size: 13px; color: var(--text); }
+.time-rows { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.time-row { display: inline-flex; align-items: center; gap: 5px; }
+.time-row .time-h,
+.time-row .time-m {
+  width: 48px; padding: 5px 6px; border-radius: 7px; text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.time-row .time-h:focus,
+.time-row .time-m:focus { outline: none; border-color: var(--accent); background: #fff; }
+.time-colon { color: var(--muted); font-weight: 600; }
+.time-del {
+  width: 24px; height: 24px; padding: 0; margin-left: 2px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line); border-radius: 6px; background: #fff;
+  color: var(--muted); font-size: 14px; line-height: 1; cursor: pointer;
+}
+.time-del:hover { color: var(--err); border-color: var(--err); }
+.time-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.time-tools .hint { margin: 0; }

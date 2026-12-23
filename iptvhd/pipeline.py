@@ -278,11 +278,12 @@ def load_sources(settings: Settings, log: Logger | None = None) -> list[dict]:
 
 
 # --------------------------------------------------------------------------- #
-# 低频抽测：默认零请求防限流，但每隔几轮做一次真实测速，把码率/速率缓存起来，
-# 让面板能持续显示「码率/测速」而不是永远「未测速」。
+# 定时抽测：默认零请求防限流，只在面板选定的整点做一次真实测速（码率/速率），
+# 把结果缓存起来让面板能持续显示「码率/测速」而不是永远「未测速」。
+# 以前是「每 N 轮抽一次」，轮到白天更新时会把央视频 61 台打到 403 冷却，
+# 现在改由调度器在选定整点带 ``measure=True`` 触发（只更新央视频）。
 # --------------------------------------------------------------------------- #
 _MEASURE_FILE = "measure.json"          # 抽测结果缓存，落在 output 目录下
-_MEASURE_EVERY = 4                       # 每 4 轮抽测一次（config 可覆盖）
 
 
 def _measure_path(settings: Settings) -> Path:
@@ -305,31 +306,6 @@ def _save_measure(settings: Settings, data: dict) -> None:
         )
     except OSError:
         pass
-
-
-def _measure_every(settings: Settings) -> int:
-    try:
-        return max(1, int(settings.get("probe", "measure_every", _MEASURE_EVERY)))
-    except (TypeError, ValueError):
-        return _MEASURE_EVERY
-
-
-def _is_measure_round(settings: Settings) -> bool:
-    """这一轮要不要做真实抽测。
-
-    用一个计数文件记录轮次：每轮 +1，``round % every == 0`` 时抽测。
-    计数文件不存在时视为第 1 轮（立即抽一次，好让面板第一次就有数据）。
-    """
-    counter = settings.data_dir / "measure_round"
-    try:
-        round_no = int(counter.read_text(encoding="utf-8").strip() or "0") + 1
-    except (OSError, ValueError):
-        round_no = 1
-    try:
-        counter.write_text(str(round_no), encoding="utf-8")
-    except OSError:
-        pass
-    return round_no % _measure_every(settings) == 0
 
 
 def _enable_measure(sources: list[dict]) -> list[dict]:
@@ -966,8 +942,63 @@ def _merge_module_report(report: RunReport, prev: dict, module: str) -> None:
     report.modules = merged
 
 
-def run_update(settings: Settings, log: Logger | None = None, *, only_module: str = "") -> RunReport:
-    """跑一轮更新。``only_module`` 指定时只重采这一个模块，其它模块沿用上一轮结果。"""
+def _merge_skipped_result(
+    settings: Settings, fresh: list[Channel], skip_modules: list[str] | tuple[str, ...], log: Logger,
+) -> tuple[list[Channel], dict]:
+    """全量更新里跳过的模块（如按独立整点更新的央视频）：沿用上一轮频道，其它照常替换。
+
+    和 ``_merge_module_result`` 相反：那边是只替换一个模块，这边是只保留几个模块。
+    """
+    prev = load_result(settings) or {}
+    skip = {display_module(str(x).strip()) for x in skip_modules if str(x).strip()}
+    keep = [ch for ch in _rows_to_channels(prev.get("channels") or []) if display_module(ch.group) in skip]
+    log(
+        f"[增量] 模块 {'、'.join(sorted(skip))} 由独立时段更新，本轮全量沿用上一轮 "
+        f"{len(keep)} 个频道，其它模块照常刷新"
+    )
+    return keep + fresh, prev.get("report") or {}
+
+
+def _merge_skipped_report(
+    report: RunReport, prev: dict, skip_modules: list[str] | tuple[str, ...],
+) -> None:
+    """把全量更新里跳过模块的统计补回本轮报告：总数近似为全局，台账换回旧的那一份。"""
+    skip = {display_module(str(x).strip()) for x in skip_modules if str(x).strip()}
+    if not skip:
+        return
+    prev_mods = [
+        row for row in (prev.get("modules") or [])
+        if isinstance(row, dict) and display_module(str(row.get("name") or "")) in skip
+    ]
+    new_mods = [
+        row for row in (report.modules or [])
+        if isinstance(row, dict) and display_module(str(row.get("name") or "")) not in skip
+    ]
+    report.modules = prev_mods + new_mods
+    for key in ("collected", "probed", "alive"):
+        extra = sum(int(row.get(key) or 0) for row in prev_mods)
+        setattr(report, key, int(getattr(report, key) or 0) + extra)
+    old_sources = [
+        row for row in (prev.get("sources") or [])
+        if display_module(str(row.get("name") or "")) in skip
+    ]
+    report.sources = old_sources + list(report.sources or [])
+
+
+def run_update(
+    settings: Settings,
+    log: Logger | None = None,
+    *,
+    only_module: str = "",
+    skip_modules: list[str] | tuple[str, ...] = (),
+    measure: bool = False,
+) -> RunReport:
+    """跑一轮更新。
+
+    ``only_module`` 指定时只重采这一个模块，其它模块沿用上一轮结果。
+    ``skip_modules`` 反过来：全量更新时跳过这些模块，沿用上一轮结果（给
+    「央视频按独立整点更新」用）。``measure=True`` 时才做真实抽测（码率/测速）。
+    """
     log = log or _noop
     report = RunReport(started_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     if only_module:
@@ -1014,12 +1045,37 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
             report.sources = list(prev.get("sources") or [])
             report.missing = list(prev.get("missing") or [])
             return report
-    measure_round = _is_measure_round(settings)
+    elif skip_modules:
+        # 全量更新里跳过按独立整点更新的模块（央视频）：本轮不采它的源，
+        # 频道和统计沿用上一轮，其它模块照常刷新。
+        skipped = {display_module(str(x).strip()) for x in skip_modules if str(x).strip()}
+        kept = [
+            s for s in sources
+            if display_module(str(s.get("name") or "").strip()) not in skipped
+        ]
+        if len(kept) != len(sources):
+            log(
+                f"[跳过] 模块 {'、'.join(sorted(skipped))} 按独立整点更新，"
+                f"本轮全量不采它（跳过 {len(sources) - len(kept)} 个源）"
+            )
+        sources = kept
+        if not sources:
+            # 除了跳过的模块没有别的源可采：整轮保持上一轮结果不动
+            log("[跳过] 本轮没有其它可采的源，保留上一轮结果不动")
+            report.published = _previous_published(settings)
+            prev = (load_result(settings) or {}).get("report") or {}
+            for key in ("collected", "probed", "alive", "channels_total", "channels_matched"):
+                setattr(report, key, int(prev.get(key) or 0))
+            report.sources = list(prev.get("sources") or [])
+            report.missing = list(prev.get("missing") or [])
+            report.modules = list(prev.get("modules") or [])
+            return report
+    measure_round = bool(measure)
     if measure_round:
-        # 抽测轮：主源临时打开 resolve + verify_segment，去取真实地址并测速。
-        # 这一轮会多打几十个上游请求，但每 N 轮才一次，不会让限流常态化。
+        # 定时抽测：主源临时打开 resolve + verify_segment，去取真实地址并测速。
+        # 只在调度器选定的整点触发，平时轮次保持零请求，不会把限流常态化。
         sources = _enable_measure(sources)
-        log(f"[抽测] 本轮开启真实测速（每 {_measure_every(settings)} 轮一次）")
+        log("[抽测] 本轮开启真实测速（定时抽测时段）")
     collectors = build_collectors(sources)
     if not collectors:
         log("! 没有启用的采集源，请检查 config/sources.toml")
@@ -1182,6 +1238,10 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
     prev_report: dict = {}
     if only_module:
         channels, prev_report = _merge_module_result(settings, channels, only_module, log)
+    elif skip_modules:
+        channels, prev_report = _merge_skipped_result(settings, channels, skip_modules, log)
+        report.channels_total = len(channels)
+        report.channels_matched = len([c for c in channels if c.streams])
 
     out_dir = settings.data_dir
     m3u_path = out_dir / "result.m3u"
@@ -1222,6 +1282,8 @@ def run_update(settings: Settings, log: Logger | None = None, *, only_module: st
     if only_module:
         # published 上面已按合并后的完整列表算好，不再叠加；其余统计项才合并
         _merge_module_report(report, prev_report, only_module)
+    elif skip_modules:
+        _merge_skipped_report(report, prev_report, skip_modules)
     writers.write_json(channels, json_path, report)
     writers.write_json(channels, out_dir / "latest.json", report)
     log(

@@ -180,6 +180,50 @@ function renderRegion(r) {
   box.textContent = text;
 }
 
+// 时刻行（「时 : 分」两个输入框，可加多行）：央视频独立更新 / 抽测时刻共用。
+// 后端存 "HH:MM" 字符串数组；列表为空时给一行空行让用户直接填。
+function timeRowHtml(h, m) {
+  return `<div class="time-row">`
+    + `<input class="time-h" type="text" inputmode="numeric" maxlength="2" placeholder="03" aria-label="时" value="${h == null ? "" : h}">`
+    + `<span class="time-colon">:</span>`
+    + `<input class="time-m" type="text" inputmode="numeric" maxlength="2" placeholder="00" aria-label="分" value="${m == null ? "" : m}">`
+    + `<button type="button" class="time-del" title="删除这个时刻" aria-label="删除">×</button>`
+    + `</div>`;
+}
+
+function renderTimeRows(id, times) {
+  const box = $(id);
+  if (!box) return;
+  const list = (Array.isArray(times) ? times : []).map((t) => String(t).split(":"));
+  if (!list.length) list.push(["", ""]);
+  box.innerHTML = list.map(([h, m]) => timeRowHtml(h, m)).join("");
+}
+
+// 收集成后端要的 "HH:MM" 数组：整行空着或填得不合法（不是数字/越界）的行忽略
+function timeRowsValues(id) {
+  const box = $(id);
+  if (!box) return [];
+  const out = [];
+  box.querySelectorAll(".time-row").forEach((row) => {
+    const hTxt = (row.querySelector(".time-h") || {}).value || "";
+    const mTxt = (row.querySelector(".time-m") || {}).value || "";
+    const h = hTxt.trim();
+    const m = mTxt.trim();
+    if (!h && !m) return;
+    if (!/^\d{1,2}$/.test(h)) return;
+    if (m && !/^\d{1,2}$/.test(m)) return;
+    const hh = Number(h);
+    const mm = m ? Number(m) : 0;
+    if (hh > 23 || mm > 59) return;
+    out.push(String(hh).padStart(2, "0") + ":" + String(mm).padStart(2, "0"));
+  });
+  return Array.from(new Set(out)).sort();
+}
+
+function fmtTimes(arr) {
+  return (Array.isArray(arr) ? arr : []).join("、");
+}
+
 // 状态页的键值表：把「顶栏四张卡」没覆盖到的信息补齐（宽带识别、开关、模式、间隔）
 function fillOverview(d) {
   const rep = d.report || {};
@@ -214,6 +258,10 @@ function fillOverview(d) {
 
   const iv = Number(s.interval_hours);
   put("ovInterval", !iv ? "关闭（只手动更新）" : iv + " 小时");
+  put(
+    "ovSched",
+    `央视频 ${fmtTimes(s.ysp_times) || "跟随全量"} · 抽测 ${fmtTimes(s.measure_times) || "关闭"}`
+  );
 
   const st = d.stats || {};
   const hiddenCount = (s.hidden || []).length;
@@ -517,6 +565,8 @@ function fillSettings(s) {
     if ($("warmNextDetail")) $("warmNextDetail").hidden = !$("setWarmNext").checked;
   }
   if ($("setInterval")) $("setInterval").value = s.interval_hours != null ? s.interval_hours : "";
+  renderTimeRows("yspTimes", s.ysp_times);
+  renderTimeRows("measureTimes", s.measure_times);
   if ($("setTtl")) $("setTtl").value = s.playlist_ttl != null ? s.playlist_ttl : "";
   if ($("setCache")) $("setCache").value = s.cache_mb != null ? s.cache_mb : "";
   if ($("setEpgSource")) $("setEpgSource").value = s.epg_source || "";
@@ -846,6 +896,9 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
     // 换台预热（仅央视频）：默认关，面板勾选即时保存
     warm_next: $("setWarmNext") ? $("setWarmNext").checked : false,
     interval_hours: Number($("setInterval").value || 0),
+    // 央视频独立更新时刻（空 = 跟随全量）；抽测时刻（空 = 关闭）
+    ysp_times: timeRowsValues("yspTimes"),
+    measure_times: timeRowsValues("measureTimes"),
     playlist_ttl: Number($("setTtl").value || 1),
     cache_mb: Number($("setCache").value || 96),
     epg_source: $("setEpgSource").value.trim(),
@@ -2660,6 +2713,50 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!el) return;
     // checkbox 用 change，文本框用 input；两边都只是标脏，不改任何东西
     el.addEventListener(el.type === "checkbox" ? "change" : "input", () => {
+      settingsDirty = true;
+    });
+  });
+  // 时刻行是动态渲染的：事件委托标脏；「时」填满两位自动跳到「分」；
+  // 删除一行后若空了补一行空行；「＋ 添加时刻」追加一行空行并聚焦。
+  [["yspTimes", "btnAddYspTime"], ["measureTimes", "btnAddMeasureTime"]].forEach(([id, btnId]) => {
+    const box = $(id);
+    const add = $(btnId);
+    if (add) {
+      add.addEventListener("click", () => {
+        if (!box) return;
+        const rows = box.querySelectorAll(".time-row");
+        // 只有一行且还空着：直接用这一行，不再叠一行空的
+        const last = rows.length ? rows[rows.length - 1] : null;
+        if (last) {
+          const hEl = last.querySelector(".time-h");
+          const mEl = last.querySelector(".time-m");
+          if (hEl && mEl && !hEl.value.trim() && !mEl.value.trim()) { hEl.focus(); return; }
+        }
+        box.insertAdjacentHTML("beforeend", timeRowHtml("", ""));
+        const fresh = box.querySelector(".time-row:last-child .time-h");
+        if (fresh) fresh.focus();
+        settingsDirty = true;
+      });
+    }
+    if (!box) return;
+    box.addEventListener("input", (e) => {
+      settingsDirty = true;
+      // 只留数字；「时」输满两位自动跳「分」
+      const el = e.target;
+      if (!el || !el.matches("input.time-h, input.time-m")) return;
+      const digits = el.value.replace(/\D/g, "").slice(0, 2);
+      if (digits !== el.value) el.value = digits;
+      if (el.classList.contains("time-h") && digits.length === 2) {
+        const mEl = el.closest(".time-row")?.querySelector(".time-m");
+        if (mEl) mEl.focus();
+      }
+    });
+    box.addEventListener("click", (e) => {
+      const del = e.target.closest(".time-del");
+      if (!del) return;
+      const row = del.closest(".time-row");
+      if (row) row.remove();
+      if (!box.querySelector(".time-row")) box.innerHTML = timeRowHtml("", "");
       settingsDirty = true;
     });
   });

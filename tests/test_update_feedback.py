@@ -78,7 +78,7 @@ class TestUpdateFeedback(unittest.TestCase):
         self.assertIn("央视频", d["message"])
 
     def test_trigger_records_module_and_duration(self):
-        def fake_update(settings, log=None, *, only_module=""):
+        def fake_update(settings, log=None, *, only_module="", skip_modules=(), measure=False):
             self.assertEqual(only_module, "央视频")
             time.sleep(0.05)
             return _FakeReport()

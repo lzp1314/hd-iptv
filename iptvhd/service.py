@@ -915,6 +915,10 @@ class State:
         # 本轮（或上一轮）更新的目标模块：空字符串 = 全量；面板据此在对应卡片上
         # 显示「更新中…」和进度，避免点了「更新此源」看起来没反应。
         self.update_module = ""
+        self.update_measure = False
+        # 定时任务已执行到的整点槽（任务名 → "YYYY-MM-DD HH"）：同一整点只跑一次，
+        # 上一条更新还在跑时下一条 15 秒后重试，直到本小时内跑掉或跨过整点。
+        self.sched_done: dict[str, str] = {}
         self.last_duration: float | None = None
         self._run_started = 0.0
         self.report: dict = {}
@@ -1112,6 +1116,10 @@ class State:
         s = self.settings
         return {
             "interval_hours": s.interval_hours,
+            # 央视频独立更新时刻（"HH:MM" 列表）；空 = 跟随全局全量更新
+            "ysp_times": s.ysp_times,
+            # 真实抽测时刻（"HH:MM" 列表）；空 = 关闭抽测，缺省每天 02:00
+            "measure_times": s.measure_times,
             "playlist_ttl": s.playlist_ttl,
             "cache_mb": int(s.relay_cache_mb),
             "play_mode": s.play_mode,
@@ -1303,24 +1311,52 @@ class State:
             self.log(f"! 节目单构建失败：{exc}")
 
     # ---------------- 更新 ----------------
-    def trigger(self, module: str = "") -> bool:
+    def trigger(
+        self,
+        module: str = "",
+        *,
+        measure: bool = False,
+        skip_modules: tuple[str, ...] = (),
+        source: str = "",
+    ) -> bool:
         """异步触发一次更新，已有任务在跑时返回 False。
 
         ``module`` 非空时只重采这一个模块，其它模块沿用上一轮结果。
+        ``measure=True`` 时这一轮做真实抽测（码率/测速）；``skip_modules``
+        用于全量更新跳过按独立整点更新的模块。``source`` 只用于日志标注来源。
         """
         with self.lock:
             if self.running:
                 return False
             self.running = True
             self.update_module = module
+            self.update_measure = bool(measure)
             self._run_started = time.monotonic()
             self.last_started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        threading.Thread(target=self._run, args=(module,), daemon=True).start()
+        threading.Thread(
+            target=self._run,
+            args=(module, bool(measure), tuple(skip_modules), source),
+            daemon=True,
+        ).start()
         return True
 
-    def _run(self, module: str = "") -> None:
+    def _run(
+        self,
+        module: str = "",
+        measure: bool = False,
+        skip_modules: tuple[str, ...] = (),
+        source: str = "",
+    ) -> None:
+        if source:
+            self.log(f"[定时] {source}：开始更新")
         try:
-            report = run_update(self.settings, log=self.log, only_module=module)
+            report = run_update(
+                self.settings,
+                log=self.log,
+                only_module=module,
+                skip_modules=skip_modules,
+                measure=measure,
+            )
             with self.lock:
                 self.report = report.as_dict()
                 self.last_error = ""
@@ -2211,24 +2247,75 @@ def make_handler(state: State):
     return Handler
 
 
+def _due_tasks(
+    settings, now: datetime, mono: float, last_full: float, done: dict[str, str],
+) -> list[tuple[str, str]]:
+    """这一拍到点的定时任务，返回 ``[(task, slot)]``。
+
+    task：``full`` = 全局全量（央视频开了独立时刻时跳过它）；``ysp`` = 央视频独立
+    时刻更新；``measure`` = 真实抽测定时。``done`` 记各任务已执行的槽位
+    ``"YYYY-MM-DD HH:MM"``，同一时刻只跑一次；上一条更新还在跑时不写 done，
+    下一拍（15 秒后）重试——2 分钟窗口内补跑，不会因为恰好撞上全量更新就丢掉。
+    """
+    date = now.strftime("%Y-%m-%d")
+    tasks: list[tuple[str, str]] = []
+    interval = settings.interval_hours
+    if interval > 0 and mono - last_full >= interval * 3600:
+        tasks.append(("full", f"{date} {now.hour:02d}"))
+    # 央视频模块被面板关掉时，独立更新和抽测都不必按点跑（跑了也没源可采）
+    ysp_on = not settings.module_disabled("央视频")
+    now_min = now.hour * 60 + now.minute
+    if ysp_on:
+        # 抽测只在「还有定时更新在跑」时才有意义：全局自动更新关掉、央视频也不独立时不单独拉起
+        can_measure = interval > 0 or settings.ysp_independent
+        pairs: list[tuple[str, list[str]]] = [("ysp", settings.ysp_times)]
+        if can_measure:
+            pairs.append(("measure", settings.measure_times))
+        for kind, times in pairs:
+            for t in times:
+                try:
+                    hh, mm = t.split(":")
+                    due_min = int(hh) * 60 + int(mm)
+                except (ValueError, AttributeError):
+                    continue
+                # 2 分钟窗口（取模照顾跨零点）：到点后最多晚 2 分钟补跑
+                if (now_min - due_min) % (24 * 60) >= 2:
+                    continue
+                slot = f"{date} {t}"
+                if done.get(kind) != slot:
+                    tasks.append((kind, slot))
+                    break
+    return tasks
+
+
 def _scheduler(state: State) -> None:
-    """定时更新。间隔可以被面板改掉，所以每轮都重新读一次。"""
+    """定时更新：全局间隔 + 央视频独立整点 + 抽测整点，每一拍都重新读设置。"""
+    # 启动后第一拍就视为全量到期（和旧版一致：服务起来先跑一轮）。serve() 里
+    # run_on_start 已经在跑时 trigger 返回 False，不会并发叠加。
+    last_full = time.monotonic() - max(0.0, state.settings.interval_hours) * 3600
     while True:
-        interval = state.settings.interval_hours
-        if interval <= 0:
-            time.sleep(15)
-            continue
-        state.trigger()
-        # 宽带识别只在启动时跑过一次，缓存一天就过期，容器长期不重启时
-        # 面板那行会消失、自动按省取源也拿不到省份。每轮顺手刷一次；
-        # detect() 命中缓存就直接返回，不会每轮都去查归属地接口。
-        state.refresh_region()
-        finish_at = time.time() + interval * 3600
-        while time.time() < finish_at:
-            # 分片睡眠：面板把间隔改小以后最多 15 秒就生效
-            time.sleep(min(15.0, max(1.0, finish_at - time.time())))
-            if abs(state.settings.interval_hours - interval) > 1e-6:
-                break
+        time.sleep(15)
+        settings = state.settings
+        now = datetime.now()
+        mono = time.monotonic()
+        for task, slot in _due_tasks(settings, now, mono, last_full, state.sched_done):
+            if task == "full":
+                # 央视频开了独立整点：全量更新不再重采它（沿用上一轮），
+                # 免得白天的全量把央视频又打一轮请求
+                skip = ("央视频",) if settings.ysp_independent else ()
+                if state.trigger(skip_modules=skip, source="全量定时更新"):
+                    last_full = mono
+                    state.sched_done["full"] = slot
+                    # 宽带识别缓存一天就过期，容器长期不重启时每轮顺手刷一次
+                    state.refresh_region()
+            elif task == "ysp":
+                if state.trigger("央视频", source=f"央视频独立时段 {slot.split(' ')[-1]}"):
+                    state.sched_done["ysp"] = slot
+            elif task == "measure":
+                if state.trigger(
+                    "央视频", measure=True, source=f"央视频抽测时段 {slot.split(' ')[-1]}",
+                ):
+                    state.sched_done["measure"] = slot
 
 
 class Server(ThreadingHTTPServer):
@@ -2270,6 +2357,17 @@ def serve(settings: Settings, host: str = "0.0.0.0", port: int = 9797) -> None:
     interval = settings.interval_hours
     state.log(
         f"定时更新：每 {interval:g} 小时一次" if interval > 0 else "定时更新：已关闭（面板里可以打开）"
+    )
+    if settings.ysp_times:
+        state.log(
+            "央视频独立更新：每天 " + "、".join(settings.ysp_times)
+            + "（全量定时更新不再重采央视频）"
+        )
+    m_times = settings.measure_times
+    state.log(
+        "抽测时间：每天 " + "、".join(m_times) + "（真实测速，只影响央视频）"
+        if m_times
+        else "抽测时间：已关闭（央视频码率/测速沿用上次缓存）"
     )
 
     httpd = Server((host, port), make_handler(state))
