@@ -602,13 +602,34 @@ function fillSettings(s) {
       const channels = m.channels && typeof m.channels === "object" ? m.channels : {};
       const count = Number(m.count) || 0;
       const collected = Number(m.collected) || 0;
-      const statusCls = m.enabled ? "on" : "off";
+      const available = m.available !== false;
+      const skipReason = String(m.skip_reason || "");
+      const isLocal = name === "本省官方源";
+      const local = (isLocal && m.local && typeof m.local === "object") ? m.local : null;
+      const statusCls = (available && m.enabled) ? "on" : "off";
       const busy = busyModule === name;
       // count = 当前列表里真有的频道；collected = 历史采集条数。
       // 开着却一条都没进列表时，别拿历史数字冒充"抓到 N 个"，要明确催一次更新。
       let statusTxt;
       if (busy) {
         statusTxt = "◌ 正在更新这个源…（采集与探测需要一会儿，完成后自动刷新）";
+      } else if (!available) {
+        statusTxt = `○ ${skipReason || "当前宽带上不可用，已自动跳过"}`;
+      } else if (isLocal) {
+        // 本省官方源：按保存的省份 + 运营商去公开库拉清单，状态直接说能不能拉到
+        if (!m.enabled) {
+          statusTxt = `○ 已关闭${local && local.reason ? " · " + local.reason : ""}`;
+        } else if (local && local.state === "ok") {
+          statusTxt = `● 正常 · 已接入 ${local.entries} 条线路，覆盖 ${local.channels_total} 个台`
+            + (local.updated_at ? ` · 拉取于 ${local.updated_at}` : "");
+        } else if (local && local.state === "stale") {
+          statusTxt = `◐ 沿用上次缓存（${local.entries} 条 / ${local.channels_total} 个台，${local.updated_at || "较早"}）`
+            + (local.reason ? ` · ${local.reason}` : "");
+        } else if (local && local.state === "unknown") {
+          statusTxt = `○ ${local.reason || "还没识别出本机宽带"}`;
+        } else {
+          statusTxt = `○ 还没拉到可接入的清单${local && local.reason ? " · " + local.reason : ""}`;
+        }
       } else if (!m.enabled) {
         statusTxt = `○ 已关闭 · 上次抓到 ${collected || count} 个频道`;
       } else if (count > 0) {
@@ -626,13 +647,27 @@ function fillSettings(s) {
         const more = names.length > 4 ? ` 等 ${names.length} 个` : `（${names.length}）`;
         return `<span class="builtin-chip" title="${esc(names.join("、"))}">${esc(c)} ${esc(preview)}${esc(more)}</span>`;
       }).join("");
-      const detail = members.length
-        ? `包含底层源：${members.map(esc).join("、")}`
-        : "当前配置里没有这一组的底层源，打开后下一轮才会采集。";
+      const localChips = (isLocal && local && Array.isArray(local.channels) && local.channels.length)
+        ? `<div class="builtin-chips"><span class="builtin-chip" title="${esc(local.channels.join("、"))}">可接入 ${esc(local.channels.slice(0, 6).join("、"))}${local.channels.length > 6 ? ` 等 ${local.channels.length} 个` : `（${local.channels.length}）`}</span></div>`
+        : "";
+      let detail;
+      if (isLocal) {
+        detail = "按「宽带与省份」保存的省份 + 运营商，去公开清单库拉取本省运营商的单播清单；只收模板内的央视 / 卫视，和内置的湖北移动源互不影响。";
+      } else if (name === "运营商官方源") {
+        detail = "项目内置的湖北移动清单，仅湖北移动宽带可用；其它省份 / 运营商自动跳过，不再白跑。";
+      } else if (name === "官方直连") {
+        detail = "公开的各省广电 / 央视官方 CDN 列表（如湖南卫视、浙江卫视），和运营商单播源分开管理。";
+      } else {
+        detail = members.length
+          ? `包含底层源：${members.map(esc).join("、")}`
+          : "当前配置里没有这一组的底层源，打开后下一轮才会采集。";
+      }
       // 关闭的模块不给「更新此源」：开关关着时订阅也会把它过滤掉，更新了看不到。
       // 更新进行中时按钮保持禁用并写「更新中…」，等 5 秒轮询重绘也不会被还原成可点。
       let updateBtn;
-      if (!m.enabled) {
+      if (!available) {
+        updateBtn = `<button type="button" class="builtin-update" disabled title="${esc(skipReason || "当前宽带上不可用")}">更新此源</button>`;
+      } else if (!m.enabled) {
         updateBtn = `<button type="button" class="builtin-update" disabled title="先打开开关再更新">更新此源</button>`;
       } else if (busy) {
         updateBtn = `<button type="button" class="builtin-update is-busy" disabled>更新中…</button>`;
@@ -643,17 +678,18 @@ function fillSettings(s) {
       }
       const ledTxt = ledgerText(m.ledger);
       const inMain = m.in_main !== false;
-      return `<div class="builtin-module${busy ? " is-updating" : ""}" data-module="${esc(name)}">`
+      return `<div class="builtin-module${busy ? " is-updating" : ""}${available ? "" : " is-unavailable"}" data-module="${esc(name)}"${available ? "" : ' data-unavailable="1"'}>`
         + `<div class="builtin-head">`
         + `<label class="builtin-toggle">`
-        + `<input type="checkbox" class="module-switch"${m.enabled ? " checked" : ""}>`
+        + `<input type="checkbox" class="module-switch"${m.enabled ? " checked" : ""}${available ? "" : " disabled"}>`
         + `</label>`
         + `<button type="button" class="builtin-name">${esc(name)}</button>`
         + `<span class="module-type">${types.map(esc).join(" / ")}</span>`
         + `</div>`
         + `<p class="builtin-status ${busy ? "busy" : statusCls}">${esc(statusTxt)}</p>`
         + (ledTxt ? `<p class="hint builtin-ledger" title="${esc(ledTxt)}">${esc(ledTxt)}</p>` : "")
-        + (chips ? `<div class="builtin-chips">${chips}</div>` : `<p class="hint">${detail}</p>`)
+        + (chips ? `<div class="builtin-chips">${chips}</div>` : (localChips || `<p class="hint">${esc(detail)}</p>`))
+        + (chips && localChips ? `<p class="hint">${esc(detail)}</p>` : "")
         + `<label class="main-sub-row" title="取消后这个模块只采集、不进主订阅，只供自选订阅按需选择；改完点上方「保存配置」生效"><input type="checkbox" class="main-switch"${inMain ? " checked" : ""}> 进主订阅<span class="hint">${inMain ? "" : "取消后只供自选订阅"}</span></label>`
         + `<div class="builtin-actions">`
         + updateBtn
@@ -790,7 +826,9 @@ const MODULE_INFO = {
   "咪咕视频": "央视 / 卫视 / 体育等频道，播放时现换一张有效地址。账号与画质在下面单独保存。",
   "央视频": "央视与卫视的官方公开频道，匿名取流。会员频道登录暂未内置。",
   "第三方聚合源": "多条公开转播线路聚合，按 latency 自动选最快的。没有单独账号配置。",
-  "运营商官方源": "本省运营商的官方单播/组播源，按省份和运营商自动匹配。省份在「宽带与省份」页设置。",
+  "运营商官方源": "项目内置的湖北移动官方清单，仅湖北移动宽带可用；其它省份/运营商自动跳过。",
+  "官方直连": "公开的各省广电 / 央视官方 CDN 列表（湖南卫视、浙江卫视等），与运营商单播源分开。",
+  "本省官方源": "按「宽带与省份」保存的省份 + 运营商，从公开清单库拉取本省运营商单播清单；只收模板内的央视/卫视。",
   "少儿频道": "独立采集 CCTV-14、咪咕少儿分类、聚合列表里的少儿台与动画轮播，不依赖其它模块开关。播放在下面选地址族。",
 };
 
@@ -924,7 +962,7 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
   // 统一往上找这个属性，不写死某一层容器。
   if (btnId === "btnModuleSave") {
     payload.disabled_modules = Array.from(document.querySelectorAll(".module-switch"))
-      .filter((el) => !el.checked)
+      .filter((el) => !el.checked && !el.disabled)
       .map((el) => el.closest("[data-module]")?.dataset.module)
       .filter(Boolean);
     // 咪咕的启用以卡片开关为准，同时同步给配置块的下拉与后端 migu_enabled
@@ -2212,11 +2250,11 @@ function customSubModules() {
   return out;
 }
 
-function customSubLink(tokens) {
-  const list = (tokens || []).filter(Boolean);
-  if (!list.length) return "";
-  const mod = list.map((t) => encodeURIComponent(t)).join(",");
-  return `${base()}/playlist.m3u?mod=${mod}`;
+function customSubLink(presetId) {
+  const id = String(presetId || "").trim();
+  if (!id) return "";
+  // 预设订阅只认 ?sub=<预设id>：删除预设后链接立即 404，改模块链接内容跟着变
+  return `${base()}/playlist.m3u?sub=${encodeURIComponent(id)}`;
 }
 
 function customSubModName(token) {
@@ -2228,8 +2266,15 @@ function customSubModName(token) {
 function updateCustomSubPreview() {
   const input = $("customSubUrl");
   if (!input) return;
-  const link = customSubLink(Array.from(customSubPick));
+  // 只有已保存的预设才有链接：编辑已有预设时显示它的 ?sub= 地址；
+  // 新建未保存时留空，提示先保存为预设。
+  const list = Array.isArray(settings.custom_subs) ? settings.custom_subs : [];
+  const preset = customSubEditing ? list.find((x) => x.id === customSubEditing) : null;
+  const link = preset ? customSubLink(preset.id) : "";
   if (input.value !== link) input.value = link;
+  input.placeholder = customSubEditing
+    ? "保存修改后链接内容随模块变化"
+    : "先勾选模块、起名，点「保存为预设」后生成链接";
 }
 
 function renderCustomSubs() {
@@ -2276,7 +2321,7 @@ function renderCustomSubPresets() {
     return;
   }
   box.innerHTML = list.map((p) => {
-    const link = customSubLink(p.mods || []);
+    const link = customSubLink(p.id);
     const chips = (p.mods || []).map((t) => `<span class="builtin-chip">${esc(customSubModName(t))}</span>`).join("");
     return `<div class="custom-sub-item" data-id="${esc(p.id)}">`
       + `<div class="custom-sub-item-head"><b>${esc(p.name)}</b>`
@@ -2617,7 +2662,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const input = copyBtn.closest(".url-row")?.querySelector("input");
         if (!p || !input) return;
         try {
-          await navigator.clipboard.writeText(customSubLink(p.mods || []));
+          await navigator.clipboard.writeText(customSubLink(p.id));
         } catch {
           input.select();
           document.execCommand("copy");
@@ -2644,12 +2689,12 @@ document.addEventListener("DOMContentLoaded", () => {
       if (delBtn) {
         const p = list.find((x) => x.id === delBtn.dataset.subDel);
         if (!p) return;
-        if (!window.confirm(`删除自选订阅预设「${p.name}」？已复制出去的链接仍可用，只是面板里不再显示。`)) return;
+        if (!window.confirm(`删除自选订阅预设「${p.name}」？删除后这条链接立即失效，已经复制出去的也会打不开。`)) return;
         if (customSubEditing === p.id) {
           customSubEditing = "";
           if ($("customSubName")) $("customSubName").value = "";
         }
-        await saveCustomSubs(list.filter((x) => x.id !== p.id), `已删除预设「${p.name}」`);
+        await saveCustomSubs(list.filter((x) => x.id !== p.id), `已删除预设「${p.name}」，它的订阅链接已失效`);
       }
     });
   }

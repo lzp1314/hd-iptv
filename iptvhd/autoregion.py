@@ -19,14 +19,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import region
 from .collectors import parse_list
-from .ispcheck import fetch_list
+from .ispcheck import fetch_list, is_private_host, parse_endpoints
 from .normalize import ChannelMatcher, load_channels
 
 AUTO_SOURCE_NAME = "本省自动源"
@@ -113,14 +115,21 @@ def clean_list(text: str, limit: int = MAX_ENTRIES, match=None) -> list[tuple[st
     return rows
 
 
-def _template_match(settings):
-    """按频道模板给出「这个名字要不要留」的判断；模板读不到就不过滤。"""
+def _channel_matcher(settings):
+    """按频道模板构建名字匹配器；模板读不到返回 None（不过滤）。"""
     try:
         channels = load_channels(settings.channels_file)
         if not channels:
             return None
-        matcher = ChannelMatcher(channels)
+        return ChannelMatcher(channels)
     except Exception:                        # noqa: BLE001 - 模板异常不该拖垮采集
+        return None
+
+
+def _template_match(settings):
+    """按频道模板给出「这个名字要不要留」的判断；模板读不到就不过滤。"""
+    matcher = _channel_matcher(settings)
+    if matcher is None:
         return None
 
     def match(name: str) -> bool:
@@ -130,6 +139,26 @@ def _template_match(settings):
             return False
 
     return match
+
+
+def channel_names_of(settings, rows) -> list[str]:
+    """把清单条目（名字, 地址）归一成模板里的频道名，供面板显示「覆盖哪些台」。"""
+    matcher = _channel_matcher(settings)
+    names: set[str] = set()
+    for raw_name, _url in rows or []:
+        name = str(raw_name or "").strip()
+        if not name:
+            continue
+        if matcher is not None:
+            try:
+                hit = matcher.match(name)
+            except Exception:                # noqa: BLE001
+                hit = None
+            if hit is not None and hit.channel is not None:
+                names.add(hit.channel.name)
+                continue
+        names.add(name)
+    return sorted(names)
 
 
 def _serialize(rows: list[tuple[str, str]]) -> str:
@@ -147,6 +176,125 @@ def _write(path: Path, rows: list[tuple[str, str]]) -> bool:
         return False
 
 
+def _meta_path(settings, province: str, isp: str) -> Path:
+    """和清单缓存放一起：记录最近一次拉取的结果与原因，面板要展示。"""
+    return cache_path(settings, province, isp).with_suffix(".json")
+
+
+def _write_meta(settings, province: str, isp: str, state: str, reason: str = "",
+                entries: int = 0, channels: list[str] | None = None) -> None:
+    if not province or not isp:
+        return
+    data = {
+        "state": state,
+        "reason": reason,
+        "entries": int(entries),
+        "channels": list(channels or []),
+        "at": time.time(),
+        "province": province,
+        "isp": isp,
+    }
+    try:
+        path = _meta_path(settings, province, isp)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _read_meta(settings, province: str, isp: str) -> dict:
+    try:
+        data = json.loads(_meta_path(settings, province, isp).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _rows_of_cache(path: Path) -> list[tuple[str, str]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    rows: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        name, sep, url = line.partition(",")
+        if not sep or not url.strip():
+            continue
+        rows.append((name.strip(), url.strip()))
+    return rows
+
+
+def status(settings) -> dict:
+    """当前「本省官方源」的状态，纯本地读取，不发网络。
+
+    返回面板卡片要展示的全部信息：是否可用、省份/运营商、最近一次拉取结果与
+    原因（``state`` / ``reason``）、接入了多少条线路、覆盖哪些台、缓存时间。
+    状态文案由后端统一给，前端只按 ``state`` 决定颜色即可。
+    """
+    province, isp = region_of(settings)
+    skip = _skip_reason(province, isp)
+    meta = _read_meta(settings, province, isp) if (province and isp) else {}
+    path = cache_path(settings, province, isp) if (province and isp) else None
+    try:
+        cache_ok = bool(path and path.exists() and path.stat().st_size > 0)
+    except OSError:
+        cache_ok = False
+    rows = _rows_of_cache(path) if cache_ok else []
+    if cache_ok:
+        meta_channels = meta.get("channels")
+        channels = (
+            [str(x) for x in meta_channels if str(x).strip()]
+            if isinstance(meta_channels, list) and meta_channels
+            else channel_names_of(settings, rows)
+        )
+    else:
+        channels = []
+    updated_at = ""
+    if cache_ok:
+        try:
+            updated_at = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            updated_at = ""
+
+    if not settings.auto_region:
+        state, reason = "off", "自动按省取源已关闭（到面板打开后才会拉取）"
+    elif skip:
+        state, reason = "skip", skip
+    elif not province or not isp:
+        state, reason = "unknown", "还没识别出本机宽带（或服务刚启动），识别出来后下一轮生效"
+    elif cache_ok:
+        cached_state = str(meta.get("state") or "")
+        state = "stale" if cached_state == "stale" else "ok"
+        reason = str(meta.get("reason") or "")
+    else:
+        state = str(meta.get("state") or "none")
+        reason = str(meta.get("reason") or "还没有拉取过，保存省份/运营商后点「更新此源」")
+    if state in ("ok", "stale") and not cache_ok:
+        # 清单缓存被清掉 / 换了目录：别再说「正常 0 条」
+        state, reason = "none", "还没有拉取过，保存省份/运营商后点「更新此源」"
+
+    return {
+        "enabled": bool(settings.auto_region),
+        "province": province,
+        "isp": isp,
+        "province_name": region.PROVINCES.get(province, ""),
+        "isp_name": region.ISP_NAMES.get(isp, ""),
+        "state": state,
+        "reason": reason,
+        "entries": len(rows) if cache_ok else 0,
+        "channels": channels[:40],
+        "channels_total": len(channels),
+        "updated_at": updated_at,
+        "cache": cache_ok,
+        "skip_reason": skip,
+    }
+
+
 def _skip_reason(province: str, isp: str) -> str:
     if not province or not isp:
         return "还没识别出本机宽带（或服务刚启动），本轮跳过，识别出来后下轮生效"
@@ -157,24 +305,27 @@ def _skip_reason(province: str, isp: str) -> str:
     return ""
 
 
-def refresh(settings, log=None) -> Path | None:
+def refresh(settings, log=None, *, force: bool = False) -> Path | None:
     """必要时拉一次本省清单，落成本地缓存。只在 ``run_update()`` 里调用。
 
+    ``force=True`` 时忽略 24h 缓存重新拉（面板给本省官方源点「更新源」时用）。
     返回可用的缓存路径；拉不到但有旧缓存时仍返回旧缓存（宁可用昨天的地址，
     也不要因为上游抖一下就把这一路源整个关掉）。
     """
     log = log or (lambda _m: None)
     if not settings.auto_region:
+        log("[自动源] 自动按省取源已关闭")
         return None
     province, isp = region_of(settings)
     reason = _skip_reason(province, isp)
     if reason:
         log(f"[自动源] {reason}")
+        _write_meta(settings, province, isp, "skip", reason)
         return None
 
     path = cache_path(settings, province, isp)
     try:
-        fresh = path.exists() and path.stat().st_size > 0 and (
+        fresh = (not force) and path.exists() and path.stat().st_size > 0 and (
             time.time() - path.stat().st_mtime < CACHE_TTL
         )
     except OSError:
@@ -184,25 +335,56 @@ def refresh(settings, log=None) -> Path | None:
 
     # 采集流程里的一天一次，超时给短一点，别把整轮更新拖住（两个镜像各重试一次）
     text, state = fetch_list(province, isp, timeout=6.0)
+    failure = ""
+    failure_state = "fail"
     if state == "ok":
-        rows = clean_list(text, match=_template_match(settings))
+        match = _template_match(settings)
+        rows = clean_list(text, match=match)
         if rows:
+            channels = channel_names_of(settings, rows)
             if _write(path, rows):
+                _write_meta(settings, province, isp, "ok", "", len(rows), channels)
                 log(f"[自动源] {province}/{isp} 取到 {len(rows)} 条模板内频道入口，本轮慢探")
                 return path
-            log("[自动源] 清单写不进 output/（检查目录权限），本轮跳过")
+            failure = "清单写不进 output/（检查目录权限）"
+            failure_state = "error"
+            log(f"[自动源] {failure}")
         else:
-            log("[自动源] 清单里没有可直连的公网单播入口（可能只有内网地址或频道名），跳过")
+            # 拉到了文件但过滤后为空：把原因说清楚，面板卡片直接显示
+            public_eps = parse_endpoints(text, include_private=True, limit=2000)
+            private_n = sum(1 for host, _port in public_eps if is_private_host(host))
+            public_n = len(public_eps) - private_n
+            if match is not None and public_n > 0:
+                failure_state = "no_channel"
+                failure = f"清单有 {public_n} 条公网地址，但频道都不在模板（央视/卫视）里"
+            elif public_n > 0:
+                failure_state = "no_address"
+                failure = "清单里的地址都不符合公网单播格式，接不进来"
+            elif private_n > 0:
+                failure_state = "private_only"
+                failure = f"清单里只有内网地址（{private_n} 条），公网侧连不上"
+            else:
+                failure_state = "placeholder"
+                failure = "清单里只有频道名、没有地址，等于没有"
+            log(f"[自动源] {province}/{isp}：{failure}")
     else:
-        log(f"[自动源] 本省清单取不到（{state}），本轮跳过，其它源不受影响")
+        failure_state = state
+        failure = "公开库没有这份清单（社区没整理过）" if state == "missing" else "公开库取不到清单（网络问题）"
+        log(f"[自动源] {province}/{isp} 清单取不到（{state}），本轮跳过，其它源不受影响")
 
-    # 上游临时不可用时，旧缓存比「什么都没有」强
+    # 上游临时不可用 / 清单为空时，旧缓存比「什么都没有」强
     try:
         if path.exists() and path.stat().st_size > 0:
             log("[自动源] 沿用上次缓存的清单")
+            old_rows = _rows_of_cache(path)
+            _write_meta(
+                settings, province, isp, "stale", failure + "，沿用上次缓存",
+                len(old_rows), channel_names_of(settings, old_rows),
+            )
             return path
     except OSError:
         pass
+    _write_meta(settings, province, isp, failure_state, failure)
     return None
 
 
@@ -232,5 +414,5 @@ def auto_source(settings, log=None) -> dict | None:
 
 __all__ = [
     "AUTO_SOURCE_NAME", "MAX_ENTRIES", "clean_list", "region_of",
-    "cache_path", "refresh", "auto_source",
+    "cache_path", "refresh", "auto_source", "status", "channel_names_of",
 ]

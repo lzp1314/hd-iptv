@@ -1014,3 +1014,7 @@ body.is-refresh-flash::after { animation: refresh-flash .45s ease-out; }
   30% { opacity: .38; }
   100% { opacity: 0; }
 }
+
+/* 当前宽带上不可用的内置模块（如非湖北移动的「运营商官方源」）：整卡淡化 */
+.builtin-module.is-unavailable { opacity: .72; }
+.builtin-module.is-unavailable .builtin-toggle input { cursor: not-allowed; }

@@ -268,6 +268,23 @@ def load_sources(settings: Settings, log: Logger | None = None) -> list[dict]:
 
     sources.extend(custom_store.as_source_dicts(custom_store.load(settings)))
 
+    # 内置的「运营商官方源」是湖北移动专属清单，只对湖北移动宽带有效。
+    # 识别出的省份/运营商明确不是湖北移动时自动跳过，免得每轮白探一遍 403；
+    # 还没识别出来时先不动（湖北移动首轮也能正常采到）。
+    province, isp = autoregion.region_of(settings)
+    if province and isp and (province, isp) != ("hubei", "mobile"):
+        from . import region as _region
+
+        where = " · ".join(
+            x for x in (_region.PROVINCES.get(province, province), _region.ISP_NAMES.get(isp, isp)) if x
+        )
+        for item in sources:
+            if str(item.get("name") or "").strip() != "运营商官方源":
+                continue
+            if item.get("enabled", True) and log:
+                log(f"[源] 运营商官方源仅湖北移动可用，当前宽带为 {where}，本轮自动跳过")
+            item["enabled"] = False
+
     # 面板关掉的模块就地标成 disabled：build_collectors 会跳过它，不采集；
     # 列表仍保留这条（只是 enabled=False），面板才能列出并让用户重新打开。
     for item in sources:
@@ -1021,7 +1038,8 @@ def run_update(
     # 自动按省取源：唯一会联网的一步，有 24 小时缓存；失败只写一行日志，
     # 绝不影响后面那些源。放在这里而不是 load_sources()，是为了让测试、
     # 面板、CLI 调 load_sources() 时保持零网络。
-    autoregion.refresh(settings, log)
+    # 单独更新「本省官方源」时强制重拉清单（忽略 24h 缓存），其余场景照旧用缓存。
+    autoregion.refresh(settings, log, force=(only_module in ("本省官方源", autoregion.AUTO_SOURCE_NAME)))
 
     template = load_channels(settings.channels_file)
     if not template:

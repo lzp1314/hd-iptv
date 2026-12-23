@@ -144,6 +144,53 @@ class TestVerdict(unittest.TestCase):
         self.assertIn("这台机器的宽带", "\n".join(lines))
 
 
+class TestVerdictWithRealRules(unittest.TestCase):
+    """面板检测带 clean_entries：按真实接入规则给「能接多少」的结论。"""
+
+    def _result(self, **over):
+        base = {
+            "province": "hunan", "isp": "unicom", "list": "ok",
+            "endpoints": 3, "private_entries": 0, "rows": [_row()],
+            "clean_entries": 12, "clean_channels": ["CCTV-1", "湖南卫视"],
+            "public_entries": 20,
+        }
+        base.update(over)
+        return base
+
+    def test_reachable_and_clean_says_can_attach(self):
+        lines = ispcheck.verdict({}, self._result())
+        text = "\n".join(lines)
+        self.assertIn("能接进来", text)
+        self.assertIn("12 条线路", text)
+        self.assertIn("2 个台", text)
+        self.assertIn("本省官方源", text)
+
+    def test_clean_but_unreachable(self):
+        lines = ispcheck.verdict({"ipv6": False}, self._result(
+            rows=[_row(status="timeout")], clean_entries=5, clean_channels=["CCTV-1"],
+        ))
+        text = "\n".join(lines)
+        self.assertIn("5 条模板内地址", text)
+        self.assertIn("连不上", text)
+        self.assertIn("IPv6", text)
+
+    def test_public_but_no_template_channel(self):
+        lines = ispcheck.verdict({}, self._result(
+            clean_entries=0, clean_channels=[], public_entries=8,
+        ))
+        text = "\n".join(lines)
+        self.assertIn("8 条公网地址", text)
+        self.assertIn("模板", text)
+
+    def test_clean_zero_falls_back_to_placeholder_text(self):
+        # 文件里只有频道名没地址：沿用原有「等于没有」的结论
+        lines = ispcheck.verdict({}, self._result(
+            clean_entries=0, clean_channels=[], public_entries=0,
+            endpoints=0, rows=[],
+        ))
+        self.assertIn("只填了频道名", "\n".join(lines))
+
+
 class TestTcpProbe(unittest.TestCase):
     def test_dns_failure(self):
         with mock.patch.object(socket, "getaddrinfo", side_effect=socket.gaierror):
@@ -179,6 +226,20 @@ class TestCheck(unittest.TestCase):
             result = ispcheck.check("hubei", "broadnet", timeout=1.0)
         self.assertEqual(result["rows"], [])
         self.assertEqual(result["list"], "missing")
+
+    def test_prefers_cleaned_endpoints_and_skips_refetch(self):
+        text = "CCTV1,http://first.example.com:8080/x.m3u8\nCCTV2,http://second.example.com/y.m3u8\n"
+        with mock.patch.object(ispcheck, "fetch_list") as fetch, \
+             mock.patch.object(ispcheck, "tcp_probe", return_value=("ok", 12.0)), \
+             mock.patch.object(ispcheck, "http_status", return_value=200):
+            result = ispcheck.check(
+                "hunan", "unicom", timeout=1.0, sample=3,
+                text=text, list_state="ok",
+                prefer_endpoints=[("second.example.com", 80)],
+            )
+        fetch.assert_not_called()
+        hosts = [r["host"] for r in result["rows"]]
+        self.assertEqual(hosts, ["second.example.com"], "只探模板内条目优先给的入口")
 
 
 class TestRun(unittest.TestCase):

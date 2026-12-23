@@ -412,6 +412,27 @@ def _module_channels(result: dict | None) -> dict[str, dict]:
     return out
 
 
+def _region_scope(settings: Settings, module: str) -> tuple[bool, str]:
+    """内置运营商/本省模块在当前宽带上是否可用；不可用时给出原因（面板直接显示）。"""
+    from . import autoregion
+    from . import region as region_mod
+
+    if module == "运营商官方源":
+        province, isp = autoregion.region_of(settings)
+        if province and isp and (province, isp) != ("hubei", "mobile"):
+            where = " · ".join(
+                x for x in (region_mod.PROVINCES.get(province, province),
+                            region_mod.ISP_NAMES.get(isp, isp)) if x
+            )
+            return False, f"仅湖北移动宽带可用；当前设置为 {where}，已自动跳过"
+        return True, ""
+    if module == "本省官方源":
+        st = autoregion.status(settings)
+        skip = str(st.get("skip_reason") or "")
+        return (False, skip) if skip else (True, "")
+    return True, ""
+
+
 def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     """面板「数据源」页的模块清单：内置大类 + 更多源。
 
@@ -451,22 +472,38 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     for module, members in BUILTIN_MODULES.items():
         # 模块只要有任意一个底层源在、且没被面板关，就算开着
         present = [m for m in members if m in by_name]
-        enabled = any(bool(by_name[m].get("enabled", True)) for m in present)
+        available, skip_reason = _region_scope(settings, module)
+        if module == "本省官方源":
+            # 本省官方源是按需拉取：缓存还没落盘时 sources 里没有它，但模块
+            # 本身仍是「开着」的，面板要显示它正在等拉取，而不是显示已关闭。
+            enabled = bool(
+                settings.auto_region and available and not settings.module_disabled(module)
+            )
+        else:
+            enabled = any(bool(by_name[m].get("enabled", True)) for m in present)
+            if not available:
+                enabled = False
         ch = found.get(module, {"total": 0, "groups": {}})
         collected = sum(int(stats.get(m, {}).get("count") or 0) for m in members)
-        builtins.append({
+        entry = {
             "name": module,
             "key": module_token(module),
             "in_main": settings.main_included(module),
             "members": list(members),
             "types": sorted({str(by_name[m].get("type") or "") for m in present if by_name[m].get("type")}),
             "enabled": enabled,
+            "available": available,
+            "skip_reason": skip_reason,
             "configurable": module in {"咪咕视频", "央视频"},
             "channels": ch["groups"],
             "count": ch["total"],
             "collected": collected,
             "ledger": ledgers.get(module),
-        })
+        }
+        if module == "本省官方源":
+            from . import autoregion
+            entry["local"] = autoregion.status(settings)
+        builtins.append(entry)
 
     from .kids import KIDS_MODULE
 
@@ -706,6 +743,44 @@ def _mod_tokens(query: str) -> list[str]:
             if tok:
                 tokens.append(tok)
     return tokens
+
+
+def _sub_id(query: str) -> str:
+    """从查询串里读预设订阅的 sub 参数（预设 id）。"""
+    for part in str(query or "").split("&"):
+        key, sep, value = part.partition("=")
+        if key == "sub" and sep:
+            return unquote(value).strip()
+    return ""
+
+
+def _preset_error(title: str) -> dict:
+    if title == "mod":
+        return {
+            "error": "自选订阅链接已改为按预设生成",
+            "hint": "旧的 ?mod= 链接已停用；请到面板「自选订阅」勾选模块、保存为预设后，复制新生成的 ?sub= 链接",
+        }
+    return {
+        "error": "自选订阅预设不存在或已删除",
+        "hint": "预设删除后链接立即失效；请到面板「自选订阅」重新保存一个预设并复制新链接",
+    }
+
+
+def _preset_view(channels: list[Channel], settings: Settings, sub_id: str):
+    """按预设 id 过滤频道；返回 (channels, error)。预设不存在 / 没频道都算失效。"""
+    preset = next((p for p in settings.custom_subs if str(p.get("id") or "") == sub_id), None)
+    if preset is None:
+        return [], _preset_error("missing")
+    wanted = {token_module(t) for t in (preset.get("mods") or [])}
+    wanted.discard("")
+    channels = _kids_visible(_custom_visible(channels, settings), settings)
+    channels = [c for c in channels if display_module(c.group) in wanted]
+    if not channels:
+        return [], {
+            "error": "自选订阅没有可用频道",
+            "hint": "所选模块当前没有已采集的频道；如果模块采集开关已关闭，请先打开并更新一次",
+        }
+    return channels, {}
 
 
 def _kids_visible(channels: list[Channel], settings: Settings) -> list[Channel]:
@@ -1630,24 +1705,18 @@ def make_handler(state: State):
                 return
             # 面板上隐藏掉的台不出现在订阅里（原始数据还在，随时能恢复）
             channels = _visible(channels, settings.hidden)
-            # 自选订阅：?mod=official,ysp,kids 按所选模块过滤，不改模块开关、
-            # 不改主订阅；只从已采集的数据里挑，停用的自定义源/隐藏台/动画
-            # 轮播子开关照常生效。
-            mod_tokens = _mod_tokens(urlsplit(self.path).query)
-            wanted_mods = [token_module(t) for t in mod_tokens]
-            wanted_mods = [m for m in wanted_mods if m]
-            custom_view = bool(wanted_mods)
+            # 自选订阅：只认预设链接 ?sub=<预设id>（按 panel.json 里的预设查模块）。
+            # 预设被删掉 / 改掉，链接立刻失效或跟着变；旧的 ?mod= 手选链接停用。
+            query = urlsplit(self.path).query
+            if _mod_tokens(query):
+                self._json(_preset_error("mod"), 404)
+                return
+            sub_id = _sub_id(query)
+            custom_view = bool(sub_id)
             if custom_view:
-                channels = _custom_visible(channels, settings)
-                channels = _kids_visible(channels, settings)
-                wanted = set(wanted_mods)
-                channels = [c for c in channels if display_module(c.group) in wanted]
-                if not channels:
-                    self._json(
-                        {"error": "自选订阅没有可用频道",
-                         "hint": "所选模块当前没有已采集的频道；如果模块采集开关已关闭，请先打开并更新一次"},
-                        404,
-                    )
+                channels, err = _preset_view(channels, settings, sub_id)
+                if err:
+                    self._json(err, 404)
                     return
             else:
                 # 关掉的源模块整组摘掉。这一步按请求现做，改开关不用等下一轮更新。
@@ -1888,9 +1957,19 @@ def make_handler(state: State):
                 self._warm(path[len("/warm/") :])
             elif path in ("/txt", "/playlist.txt", "/result.txt"):
                 result = load_result(settings) or {}
-                channels = _main_visible(
-                    _visible(_channels_from_result(result), settings.hidden), settings
-                )
+                channels = _visible(_channels_from_result(result), settings.hidden)
+                query = urlsplit(self.path).query
+                if _mod_tokens(query):
+                    self._json(_preset_error("mod"), 404)
+                    return
+                sub_id = _sub_id(query)
+                if sub_id:
+                    channels, err = _preset_view(channels, settings, sub_id)
+                    if err:
+                        self._json(err, 404)
+                        return
+                else:
+                    channels = _main_visible(channels, settings)
                 if not channels:
                     self._json({"error": "结果尚未生成，或主订阅未包含任何模块"}, 404)
                     return
@@ -2208,13 +2287,42 @@ def make_handler(state: State):
                 if not province or not isp:
                     self._json({"error": "需要同时提供省份和运营商"}, 400)
                     return
-                from .ispcheck import check as isp_check, list_note, verdict
+                from .autoregion import _template_match, channel_names_of, clean_list
+                from .ispcheck import check as isp_check, fetch_list, list_note, verdict
 
                 # 面板上是「点一下等几秒」，所以样本和超时都压小：
                 # 只要看出这省这家有没有公开入口、通不通即可，不做全量探测。
-                result = isp_check(province, isp, timeout=2.0, sample=3, list_timeout=6.0)
+                # 但过滤规则和真正接入完全一致（clean_list + 频道模板 + 80 条上限），
+                # 这样结论「能接 N 条 / 覆盖哪些台」与之后点「更新源」的结果对得上。
+                text, list_state = fetch_list(province, isp, timeout=6.0)
+                match = _template_match(settings)
+                filtered = clean_list(text, match=match) if list_state == "ok" else []
+                public_rows = clean_list(text, limit=10**6) if list_state == "ok" else []
+                channels = channel_names_of(settings, filtered) if filtered else []
+                prefer: list[tuple[str, int]] = []
+                for _name, url in filtered:
+                    try:
+                        parts = urlsplit(url)
+                        host = parts.hostname or ""
+                    except ValueError:
+                        continue
+                    if host:
+                        port = parts.port or (443 if parts.scheme == "https" else 80)
+                        prefer.append((host, port))
+                result = isp_check(
+                    province, isp, timeout=2.0, sample=3,
+                    text=text, list_state=list_state, prefer_endpoints=prefer,
+                )
+                result["clean_entries"] = len(filtered)
+                result["clean_channels"] = channels
+                result["public_entries"] = len(public_rows)
                 result["note"] = list_note(result)
                 result["verdict"] = verdict({}, result)
+                result["preview"] = {
+                    "entries": len(filtered),
+                    "channels": channels,
+                    "public_entries": len(public_rows),
+                }
                 self._json(result)
             elif path == "/api/region/scan":
                 values = self._body()

@@ -190,15 +190,36 @@ def _row(host: str, port: int, status: str, ms: float, code: int | None) -> dict
 
 
 def check(province: str, isp: str, *, timeout: float = 4.0,
-          sample: int = 5, list_timeout: float = 8.0) -> dict:
-    """跑一遍本省这一家的入口。返回结构化结果，打印交给调用方。"""
+          sample: int = 5, list_timeout: float = 8.0,
+          text: str | None = None, list_state: str | None = None,
+          prefer_endpoints: list[tuple[str, int]] | None = None) -> dict:
+    """跑一遍本省这一家的入口。返回结构化结果，打印交给调用方。
+
+    面板的「检测这个组合」已经先把清单拉下来做过模板过滤，会用 ``text`` /
+    ``list_state`` 传进来（省一次重复拉取），并把模板内条目的入口放进
+    ``prefer_endpoints``：优先探这些真实会被接进来的入口，结论才和后续
+    「更新源」的结果对得上。
+    """
     targets = list(KNOWN_HOSTS.get((province, isp), ()))
 
-    text, list_state = fetch_list(province, isp, timeout=list_timeout)
+    if text is None and list_state is None:
+        text, list_state = fetch_list(province, isp, timeout=list_timeout)
     all_eps = parse_endpoints(text, include_private=True) if list_state == "ok" else []
     public_eps = [e for e in all_eps if not is_private_host(e[0])]
     private_eps = [e for e in all_eps if is_private_host(e[0])]
-    endpoints = public_eps[:max(1, sample)]
+    if prefer_endpoints:
+        picked: list[tuple[str, int]] = []
+        seen_pref: set[tuple[str, int]] = set()
+        for host, port in prefer_endpoints:
+            key = (str(host).lower(), int(port))
+            if key not in seen_pref:
+                seen_pref.add(key)
+                picked.append(key)
+            if len(picked) >= max(1, sample):
+                break
+        endpoints = picked
+    else:
+        endpoints = public_eps[:max(1, sample)]
     targets += [f"{h}:{p}" for h, p in endpoints]
 
     rows: list[dict] = []
@@ -274,6 +295,31 @@ def verdict(info: dict, result: dict) -> list[str]:
     rows = result.get("rows") or []
     ok_rows = [r for r in rows if r["status"] == "ok"]
     lines: list[str] = []
+
+    # 面板「检测这个组合」会带 clean_entries：按真实接入规则（模板过滤 + 公网
+    # 单播校验 + 限量）算出的可接入条数；有它就直接给「能接多少」的结论。
+    clean_entries = result.get("clean_entries")
+    if clean_entries is not None:
+        clean_n = int(clean_entries or 0)
+        channels = [str(x) for x in (result.get("clean_channels") or []) if str(x).strip()]
+        shown = "、".join(channels[:8]) + (" 等" if len(channels) > 8 else "")
+        cover = f"覆盖 {len(channels)} 个台" + (f"（{shown}）" if shown else "")
+        if clean_n > 0 and ok_rows:
+            lines.append(f"结论：{where}能接进来：预计 {clean_n} 条线路，{cover}。")
+            lines.append("      到面板保存省份/运营商后，去「本省官方源」点「更新源」即可拉取；不保存不生效。")
+            return lines
+        if clean_n > 0:
+            lines.append(f"结论：{where}清单里有 {clean_n} 条模板内地址（{cover}），但抽样的入口当前连不上——")
+            if all(r["status"] == "dns" for r in rows):
+                lines.append("      入口域名解析不了，可能只在运营商内网 DNS 里存在，或者域名已废弃。")
+            elif info.get("ipv6") is False:
+                lines.append("      这台机器没有 IPv6 出口，而这类入口常常只下发 IPv6 边缘。")
+            lines.append("      先确认这台设备走的是该省该运营商家宽，再试一次；不是的话就不是给你用的。")
+            return lines
+        if clean_n == 0 and int(result.get("public_entries") or 0) > 0:
+            lines.append(f"结论：{where}清单里有 {int(result.get('public_entries') or 0)} 条公网地址，"
+                         "但频道都不在模板内（当前模板只收央视 / 卫视），接不进来。")
+            return lines
 
     if ok_rows:
         lines.append(f"结论：{where}能连上运营商入口，这条路值得接。")

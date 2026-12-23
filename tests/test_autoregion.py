@@ -366,5 +366,176 @@ class TestHubeiComposeIsolation(unittest.TestCase):
         self.assertIn("聚合源-精简线路", names)
 
 
+
+
+class TestRegionScope(unittest.TestCase):
+    """内置「运营商官方源」只对湖北移动有效；其它省份/运营商自动跳过。"""
+
+    def _sources(self, province, isp, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, s = _root(tmp, province, isp)
+            if kw.get("no_region"):
+                (root / "output" / "region.json").unlink()
+            logs: list[str] = []
+            with mock.patch.dict(os.environ, {}, clear=True):
+                items = pipeline.load_sources(s, logs.append)
+            return {x["name"]: x for x in items}, logs
+
+    def test_non_hubei_mobile_skips_builtin(self):
+        items, logs = self._sources("hunan", "unicom")
+        self.assertFalse(items["运营商官方源"]["enabled"])
+        self.assertTrue(any("仅湖北移动" in x for x in logs))
+
+    def test_hubei_mobile_keeps_builtin(self):
+        items, logs = self._sources("hubei", "mobile")
+        self.assertTrue(items["运营商官方源"]["enabled"])
+        self.assertFalse(any("仅湖北移动" in x for x in logs))
+
+    def test_unknown_region_keeps_builtin(self):
+        items, _logs = self._sources("", "", no_region=True)
+        self.assertTrue(items["运营商官方源"]["enabled"])
+
+
+class TestStatusAndMeta(unittest.TestCase):
+    def _templated(self, root, body="央视,#genre#\nCCTV-1 综合\n卫视,#genre#\n湖南卫视\n"):
+        (root / "config" / "channels.txt").write_text(body, encoding="utf-8")
+
+    def test_none_then_ok_with_channels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, s = _root(tmp, "hunan", "mobile")
+            self._templated(root)
+            st0 = autoregion.status(s)
+            self.assertEqual(st0["state"], "none")
+            self.assertIn("还没有拉取过", st0["reason"])
+            text = (
+                "央视,#genre#\n"
+                f"CCTV-1 综合,{AH}\n"
+                "湖南卫视,http://1.2.3.4/hn.m3u8\n"
+                "地方台,http://1.2.3.5/local.m3u8\n"
+            )
+            with mock.patch.object(autoregion, "fetch_list", return_value=(text, "ok")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                path = autoregion.refresh(s)
+            self.assertIsNotNone(path)
+            st = autoregion.status(s)
+            self.assertEqual(st["state"], "ok")
+            self.assertEqual(st["entries"], 2, "模板外的地方台被过滤")
+            self.assertEqual(set(st["channels"]), {"CCTV-1 综合", "湖南卫视"})
+            self.assertEqual(st["channels_total"], 2)
+            self.assertTrue(st["updated_at"])
+            meta = json.loads(
+                autoregion._meta_path(s, "hunan", "mobile").read_text(encoding="utf-8")
+            )
+            self.assertEqual(meta["state"], "ok")
+            self.assertEqual(meta["entries"], 2)
+
+    def test_missing_public_list_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _root(tmp, "hunan", "unicom")
+            _, s = _root(tmp, "hunan", "unicom")
+            with mock.patch.object(autoregion, "fetch_list", return_value=("", "missing")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                self.assertIsNone(autoregion.refresh(s))
+            st = autoregion.status(s)
+            self.assertEqual(st["state"], "missing")
+            self.assertIn("公开库没有", st["reason"])
+
+    def test_placeholder_private_no_channel_reasons(self):
+        cases = [
+            ("央视,#genre#\nCCTV-1 综合\n", None, "placeholder", "只有频道名"),
+            ("CCTV-1,http://192.168.1.5:8080/live/1.m3u8\n", None, "private_only", "内网地址"),
+            ("湖南卫视,http://1.2.3.4/hn.m3u8\n", "央视,#genre#\nCCTV-1 综合\n", "no_channel", "模板"),
+        ]
+        for text, template, want_state, want_word in cases:
+            with self.subTest(want_state):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root, s = _root(tmp, "hunan", "mobile")
+                    if template:
+                        self._templated(root, template)
+                    with mock.patch.object(autoregion, "fetch_list", return_value=(text, "ok")), \
+                         mock.patch.dict(os.environ, {}, clear=True):
+                        self.assertIsNone(autoregion.refresh(s))
+                    st = autoregion.status(s)
+                    self.assertEqual(st["state"], want_state)
+                    self.assertIn(want_word, st["reason"])
+
+    def test_stale_cache_keeps_old_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, s = _root(tmp, "hunan", "mobile")
+            self._templated(root)
+            text = f"央视,#genre#\nCCTV-1 综合,{AH}\n"
+            with mock.patch.object(autoregion, "fetch_list", return_value=(text, "ok")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                path = autoregion.refresh(s)
+            old = time.time() - 3 * 86400
+            os.utime(path, (old, old))
+            with mock.patch.object(autoregion, "fetch_list", return_value=("", "fail")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(autoregion.refresh(s), path)
+            st = autoregion.status(s)
+            self.assertEqual(st["state"], "stale")
+            self.assertIn("沿用上次缓存", st["reason"])
+            self.assertEqual(st["entries"], 1)
+            self.assertTrue(st["cache"])
+
+    def test_force_bypasses_fresh_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, s = _root(tmp, "hunan", "mobile")
+            self._templated(root)
+            first = f"央视,#genre#\nCCTV-1 综合,{AH}\n"
+            with mock.patch.object(autoregion, "fetch_list", return_value=(first, "ok")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                autoregion.refresh(s)
+            with mock.patch.object(autoregion, "fetch_list") as fetch:
+                autoregion.refresh(s)
+                fetch.assert_not_called()
+            second = "卫视,#genre#\n湖南卫视,http://1.2.3.4/hn.m3u8\n"
+            with mock.patch.object(autoregion, "fetch_list", return_value=(second, "ok")) as fetch, \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                autoregion.refresh(s, force=True)
+                fetch.assert_called_once()
+            st = autoregion.status(s)
+            self.assertEqual(st["entries"], 1)
+            self.assertEqual(st["channels"], ["湖南卫视"])
+
+    def test_catalog_scope_flags(self):
+        from iptvhd.service import _module_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root, s = _root(tmp, "hunan", "unicom")
+            cat = _module_catalog(s)
+            by = {b["name"]: b for b in cat["builtins"]}
+            official = by["运营商官方源"]
+            self.assertFalse(official["available"])
+            self.assertFalse(official["enabled"])
+            self.assertIn("仅湖北移动", official["skip_reason"])
+            local = by["本省官方源"]
+            self.assertTrue(local["available"])
+            self.assertTrue(local["enabled"])
+            self.assertEqual(local["local"]["state"], "none")
+            # 拉取成功后卡片状态跟着变
+            text = "央视,#genre#\nCCTV-1,http://1.2.3.4/a.m3u8\n"
+            with mock.patch.object(autoregion, "fetch_list", return_value=(text, "ok")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                autoregion.refresh(s)
+            local = {b["name"]: b for b in _module_catalog(s)["builtins"]}["本省官方源"]
+            self.assertEqual(local["local"]["state"], "ok")
+            self.assertEqual(local["local"]["entries"], 1)
+
+    def test_catalog_hubei_mobile_marks_local_builtin(self):
+        from iptvhd.service import _module_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _root(tmp, "hubei", "mobile")
+            _, s = _root(tmp, "hubei", "mobile")
+            cat = _module_catalog(s)
+            by = {b["name"]: b for b in cat["builtins"]}
+            self.assertTrue(by["运营商官方源"]["available"])
+            self.assertTrue(by["运营商官方源"]["enabled"])
+            self.assertFalse(by["本省官方源"]["available"])
+            self.assertIn("内置", by["本省官方源"]["skip_reason"])
+            self.assertFalse(by["本省官方源"]["enabled"])
+
+
 if __name__ == "__main__":
     unittest.main()
