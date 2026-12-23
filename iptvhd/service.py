@@ -1299,6 +1299,16 @@ class State:
         """
         clean = coerce_panel(values)
         was_kids_on = bool(self.settings.kids_enabled)
+        # 面板保存时整张表单都会一起提交（省份页的「保存」也带着节目单源、预热开关）。
+        # 没变过的项不该触发清缓存 / 重建 / 联网：以前每次保存都会把节目单清掉重下，
+        # 撞上后台正在下载/解析（epg.pw 那份几兆、几十秒）时 clear() 还会等锁，
+        # 表现就是点了保存半天按钮才回来。这里先记下旧值，只对真正变了的项动手。
+        old_epg = self.settings.epg_source
+        old_region = self.settings.region_hint
+        old_isp = self.settings.isp_hint
+        old_warm = bool(self.settings.warm_next)
+        old_main = sorted(self.settings.main_exclude)
+        old_carous = bool(self.settings.kids_cartoons)
         if "secret" in clean:
             clean["secret"] = clean_secret(clean["secret"])
         # 账号 ID 留空 = 清空账号，令牌也一起清掉（避免留下孤立的无效令牌）
@@ -1332,17 +1342,27 @@ class State:
                 relay_ysp=self.settings.ysp_relay,
                 ysp_ip_mode=self.settings.module_ip_mode("央视频"),
             )
-            if "warm_next" in clean or "main_exclude" in clean:
+            warm_changed = (
+                ("warm_next" in clean and bool(self.settings.warm_next) != old_warm)
+                or ("main_exclude" in clean and sorted(self.settings.main_exclude) != old_main)
+                or ("kids_enabled" in clean and bool(self.settings.kids_enabled) != was_kids_on)
+                or ("kids_cartoons" in clean and bool(self.settings.kids_cartoons) != old_carous)
+            )
+            if warm_changed:
                 # 勾上/取消立刻同步预热映射，不等下一次拉订阅
                 self._refresh_warm_map()
-            if "epg_source" in clean:
-                # 换了节目单源就把旧的清掉，免得播放器拿到对不上的节目单
+            if "epg_source" in clean and self.settings.epg_source != old_epg:
+                # 真的换了节目单源才清旧的重建，免得播放器拿到对不上的节目单
                 self.epg.source = self.settings.epg_source
                 self.epg.clear()
                 names = self._channel_names()
                 if self.epg.source and names:
                     threading.Thread(target=self._warm_epg, args=(names,), daemon=True).start()
-            if "region" in clean or "isp" in clean:
+            region_changed = (
+                ("region" in clean and self.settings.region_hint != old_region)
+                or ("isp" in clean and self.settings.isp_hint != old_isp)
+            )
+            if region_changed:
                 # 改了省份/运营商：重新识别，并按新组合拉一次本省清单。
                 # 放后台跑，别让面板保存卡在一个网络往返上。
                 threading.Thread(target=self._apply_region_change, daemon=True).start()
@@ -2238,16 +2258,23 @@ def make_handler(state: State):
                     # 别静默改成别的字符串让人下次进不去
                     self._json({"error": str(exc)}, 400)
                     return
-                # 密码不进日志：面板日志会显示在页面上，也可能被人截图发出去
+                # 密码不进日志：面板日志会显示在页面上，也可能被人截图发出去。
+                # 只记这次提交的那几项——以前拿整份设置（含 modules/hidden）去记，
+                # 每次保存都会往面板日志里塞一条几十 KB 的长行。
+                def _short(v) -> str:
+                    text = str(v)
+                    return text if len(text) <= 160 else text[:157] + "..."
+
                 shown = {
-                    k: ("***" if k in ("secret", "migu_token", "migu_user_id") and v else v)
-                    for k, v in updated.items()
+                    k: ("***" if k in ("secret", "migu_token", "migu_user_id") and v else _short(v))
+                    for k, v in (values or {}).items()
                 }
                 state.log(f"[设置] 已更新 {', '.join(f'{k}={v}' for k, v in shown.items())}")
                 # 飞牛台标开关打开时立刻开始验证公网直链，别等下一次拉订阅——
                 # 否则用户勾完开关看到的订阅还是全部回退本机地址，会以为没生效。
-                # 已验证过的台会被跳过，重复触发没有代价。
-                if settings.fly_logo:
+                # 已验证过的台会被跳过，重复触发没有代价。只在这次确实提交了
+                # fly_logo 时才做，别的页保存不必反复扫一遍。
+                if settings.fly_logo and "fly_logo" in (values or {}):
                     state.warm_remote_logos()
                 self._json({"ok": True, "settings": updated,
                             "remote_logos": state.remote_logos.stats()})

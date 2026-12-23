@@ -1138,6 +1138,7 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
   btn.disabled = true;
   btn.textContent = "保存中…";
   let saveOk = true;
+  let pendingRefresh = null;
   try {
     const r = await fetch("api/settings", {
       method: "POST",
@@ -1239,13 +1240,18 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
         + `自动按省取源${d.settings.auto_region === false ? "关闭" : "开启"}。`
         + "播放器里的地址如果变了，重新拉一次列表即可。";
     }
-    if (refreshAfter) await refresh();
+    if (refreshAfter) pendingRefresh = refresh();
   } catch (e) {
     saveOk = false;
     note.textContent = "保存失败：" + e.message;
   } finally {
+    // POST 已落盘、提示已写好：按钮立刻还原。后面的 refresh 只是重新拉一遍状态，
+    // 它慢（后台在更新 / 节目单在重建）不该让按钮一直停在「保存中…」。
     btn.disabled = false;
     btn.textContent = btnLabel;
+  }
+  if (pendingRefresh) {
+    try { await pendingRefresh; } catch (_) { /* 刷新失败不影响已保存的结论 */ }
   }
   return saveOk;
 }

@@ -84,6 +84,12 @@ class Epg:
         self.channels = 0
         self.built_at = 0.0
         self._lock = threading.Lock()
+        # 构建互斥：同一时刻只允许一个构建在下载/解析；第二个调用直接拿现有映射，
+        # 不排队等（下载慢起来能拖几十秒，调用方可能是播放器请求或面板刷新）。
+        self._building = threading.Lock()
+        # 版本号：clear() 一次加一。构建开始前记下，写完前再核对——
+        # 下载/解析期间被 clear 过就作废本次结果，避免把已清掉的旧节目单写回来。
+        self._gen = 0
         self._mapping: dict[str, str] = self._load_map()
 
     # ---------------- 状态 ----------------
@@ -116,8 +122,13 @@ class Epg:
         return age > self.ttl
 
     def clear(self) -> None:
-        """丢掉已生成的节目单（换了源或者关掉功能时用）。"""
+        """丢掉已生成的节目单（换了源或者关掉功能时用）。
+
+        只做很短的清空动作：**不等待**正在进行的下载/解析（那些不再拿着
+        ``_lock`` 做网络 I/O），靠 ``_gen`` 让那一轮构建作废。
+        """
         with self._lock:
+            self._gen += 1
             self._mapping = {}
             self.channels = 0
             self.built_at = 0.0
@@ -138,39 +149,60 @@ class Epg:
 
     # ---------------- 构建 ----------------
     def build(self, names: list[str]) -> dict:
-        """重新拉取并裁剪，返回映射表。失败保留旧文件。"""
-        if not self.source:
+        """重新拉取并裁剪，返回映射表。失败保留旧文件。
+
+        下载与解析都在锁外做（只拿 ``_building`` 防止两个构建撞车），
+        ``_lock`` 只在核对版本号、写产物、更新字段时短暂持有——
+        否则一次慢下载期间任何 ``clear()``（面板保存）都得干等它结束。
+        """
+        source = self.source
+        if not source:
             self.error = "未配置节目单源"
             return self._mapping
-        with self._lock:
+        if not self._building.acquire(blocking=False):
+            # 已有构建在跑：直接用现有映射，不排队等它
+            return self._mapping
+        try:
+            with self._lock:
+                gen = self._gen
             try:
                 text = self._download()
             except Exception as exc:  # noqa: BLE001 - 节目单失败不该影响观看
-                self.error = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    if gen == self._gen:
+                        self.error = f"{type(exc).__name__}: {exc}"
+                return self._mapping
+            if gen != self._gen:
+                # 下载期间被 clear（换源/关闭）：这份结果作废
                 return self._mapping
             try:
                 mapping, payload, total = _crop(text, names)
             except ET.ParseError as exc:
-                self.error = f"节目单不是合法 XML：{exc}"
+                with self._lock:
+                    if gen == self._gen:
+                        self.error = f"节目单不是合法 XML：{exc}"
                 return self._mapping
-
-            try:
-                self.dir.mkdir(parents=True, exist_ok=True)
-                tmp = self.out.with_name(self.out.name + ".tmp")
-                tmp.write_bytes(payload)
-                tmp.replace(self.out)
-                self.map_file.write_text(
-                    json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-                )
-            except OSError as exc:
-                self.error = f"写入节目单失败：{exc}"
-                return self._mapping
-
-            self._mapping = mapping
-            self.channels = total
-            self.built_at = time.time()
-            self.error = ""
-            return mapping
+            with self._lock:
+                if gen != self._gen:
+                    return self._mapping
+                try:
+                    self.dir.mkdir(parents=True, exist_ok=True)
+                    tmp = self.out.with_name(self.out.name + ".tmp")
+                    tmp.write_bytes(payload)
+                    tmp.replace(self.out)
+                    self.map_file.write_text(
+                        json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+                    )
+                except OSError as exc:
+                    self.error = f"写入节目单失败：{exc}"
+                    return self._mapping
+                self._mapping = mapping
+                self.channels = total
+                self.built_at = time.time()
+                self.error = ""
+                return mapping
+        finally:
+            self._building.release()
 
     def _download(self) -> str:
         """取原始节目单。TTL 内直接用上次下载的副本。"""
