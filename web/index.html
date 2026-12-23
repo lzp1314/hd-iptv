@@ -100,7 +100,12 @@
       源会自动走本机转发，跟这里选什么无关。某一类源在播放器上普遍报 403 / 黑屏时，
       再整站切成经本机转发。
     </p>
-    <div class="form">
+    <div class="form-group">
+      <div class="form-group-head">
+        <b>对外访问</b>
+        <span class="hint">面板怎么访问、播放器怎么取流、台标从哪来</span>
+      </div>
+      <div class="form cols-2">
       <label>播放方式
         <select id="setPlayMode">
           <option value="direct">直连 CDN（省本机带宽）</option>
@@ -118,6 +123,14 @@
         <input id="setSecret" type="text" autocomplete="off" spellcheck="false"
                placeholder="例如 tv7Kd2x，只能用字母数字和 - _ .">
       </label>
+      </div>
+    </div>
+    <div class="form-group">
+      <div class="form-group-head">
+        <b>更新与缓存</b>
+        <span class="hint">多久更新一次、央视频什么时候更新/抽测、清单与分片缓存</span>
+      </div>
+      <div class="form">
       <label>自动更新间隔（小时，0 关闭）
         <input id="setInterval" type="number" min="0" max="168" step="0.5">
         <span class="hint">聚合源地址会过期，外网使用建议 4~6 小时</span>
@@ -148,6 +161,7 @@
       <label>节目单源（留空关闭节目单）
         <input id="setEpgSource" type="text" placeholder="https://epg.pw/xmltv/epg_CN.xml">
       </label>
+      </div>
     </div>
     <p class="hint" id="settingsNote">
       套了反向代理（Lucky / Nginx）时「对外地址」留空即可，面板和订阅列表都会用你访问时的域名和端口。
