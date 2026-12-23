@@ -740,8 +740,7 @@ function fillSettings(s) {
       kidsBtn = `<button type="button" class="builtin-update" data-update="少儿频道">更新此源</button>`;
     }
     const kidLed = ledgerText(kids.ledger);
-    $("builtinModules").insertAdjacentHTML("beforeend",
-      `<div class="builtin-module${kidsBusy ? " is-updating" : ""}" data-module="少儿频道">`
+    const kidsHtml = (`<div class="builtin-module${kidsBusy ? " is-updating" : ""}" data-module="少儿频道">`
       + `<div class="builtin-head">`
       + `<label class="builtin-toggle"><input type="checkbox" id="kidsEnabled"${kidsOn ? " checked" : ""}></label>`
       + `<span class="builtin-name">少儿频道</span>`
@@ -759,8 +758,13 @@ function fillSettings(s) {
       + `<button type="button" class="builtin-config-btn" data-config="少儿频道">配置 ›</button>`
       + `</div>`
       + `</div>`);
+    // 默认顺序：少儿频道排在「咪咕视频」和「第三方聚合源」之间。
+    // 插到「第三方聚合源」前面；万一以后没有这个锚点，退回放在内置卡片末尾。
+    const kidsAnchor = $("builtinModules").querySelector('.builtin-module[data-module="第三方聚合源"]');
+    if (kidsAnchor) kidsAnchor.insertAdjacentHTML("beforebegin", kidsHtml);
+    else $("builtinModules").insertAdjacentHTML("beforeend", kidsHtml);
   }
-  // 自定义源卡片排到少儿频道后面。它写在 index.html 里（不是字符串拼的，表单很长），
+  // 自定义源卡片排在所有内置卡片（含少儿频道）后面。它写在 index.html 里（不是字符串拼的，表单很长），
   // 这里把那个节点挪进网格容器末尾。
   //
   // **必须缓存节点引用**：模块卡片是每次轮询都整块 innerHTML 重建的，重建会把
@@ -2217,25 +2221,33 @@ function newCustomSubId() {
   return `cs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-// 可供自选订阅挑选的模块清单：内置四个 → 少儿 → 自定义源 → 更多源
+// 可供自选订阅挑选的模块清单：顺序和面板卡片一致
+// （运营商官方源 → 央视频 → 本省官方源 → 官方直连 → 咪咕视频 → 少儿频道 → 第三方聚合源），
+// 之后是自定义源 → 更多源
 function customSubModules() {
   const cat = (settings && settings.modules) || {};
   const out = [];
+  const kids = cat.kids || {};
+  let kidsDone = false;
+  const pushKids = () => {
+    if (kidsDone || !kids.name) return;
+    kidsDone = true;
+    out.push({
+      token: kids.key || "kids",
+      name: kids.name,
+      collected: settings.kids_enabled !== false,
+    });
+  };
   (cat.builtins || []).forEach((m) => {
+    // 少儿频道排在第三方聚合源前面（与面板卡片顺序一致）
+    if (m.name === "第三方聚合源") pushKids();
     out.push({
       token: m.key || m.name,
       name: m.name,
       collected: !!m.enabled,
     });
   });
-  const kids = cat.kids || {};
-  if (kids.name) {
-    out.push({
-      token: kids.key || "kids",
-      name: kids.name,
-      collected: settings.kids_enabled !== false,
-    });
-  }
+  pushKids();
   const customItems = (cat.custom && Array.isArray(cat.custom.items)) ? cat.custom.items : [];
   customItems.forEach((x) => out.push({
     token: x.key || `x:${x.name}`,

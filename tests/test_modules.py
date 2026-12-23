@@ -117,9 +117,9 @@ class TestModuleSettings(unittest.TestCase):
         # 非内置源原样返回
         self.assertEqual(display_module("浙江广电"), "浙江广电")
         self.assertEqual(module_members("运营商官方源"), ("运营商官方源",))
-        self.assertEqual(set(BUILTIN_MODULES), {
-            "运营商官方源", "官方直连", "本省官方源", "第三方聚合源", "央视频", "咪咕视频",
-        })
+        self.assertEqual(list(BUILTIN_MODULES), [
+            "运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "第三方聚合源",
+        ])
 
     def test_catalog_exposes_builtins_and_folds_members(self):
         from iptvhd.service import _module_catalog
@@ -129,7 +129,7 @@ class TestModuleSettings(unittest.TestCase):
         catalog = _module_catalog(project())
         self.assertEqual(
             [b["name"] for b in catalog["builtins"]],
-            ["运营商官方源", "官方直连", "本省官方源", "第三方聚合源", "央视频", "咪咕视频"],
+            ["运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "第三方聚合源"],
         )
         names = {o["name"] for o in catalog["others"]}
         self.assertNotIn("源A", {m for b in catalog["builtins"] for m in b["members"]})
