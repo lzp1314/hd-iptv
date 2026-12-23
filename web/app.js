@@ -964,7 +964,9 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
     const miguToken = $("setMiguToken").value.trim();
     if (miguToken) payload.migu_token = miguToken;
   }
+  const btnLabel = btn.textContent;
   btn.disabled = true;
+  btn.textContent = "保存中…";
   let saveOk = true;
   try {
     const r = await fetch("api/settings", {
@@ -2424,12 +2426,48 @@ async function testCustom() {
     customNote(`测试失败：${e.message}`, true);
   } finally {
     btn.disabled = false;
+    btn.textContent = btnLabel;
   }
 }
 
 async function refresh() {
   await loadStatus();
   await loadChannels();
+}
+
+// 手动点「刷新」：整页白闪一下 + 按钮变成「刷新中…」，让人知道确实重新拉过数据。
+// 后台每 5 秒的自动轮询还走 refresh()，不会闪。
+let manualRefreshing = false;
+function flashRefresh() {
+  const body = document.body;
+  body.classList.remove("is-refresh-flash");
+  void body.offsetWidth; // 强制重排，连点也能重新触发动画
+  body.classList.add("is-refresh-flash");
+  clearTimeout(flashRefresh._t);
+  flashRefresh._t = setTimeout(() => body.classList.remove("is-refresh-flash"), 480);
+}
+
+async function manualRefresh() {
+  const btn = $("btnRefresh");
+  if (manualRefreshing) return;
+  manualRefreshing = true;
+  const label = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "刷新中…";
+  }
+  flashRefresh();
+  try {
+    await refresh();
+  } catch (e) {
+    // 拉取失败由 loadStatus 自己显示，这里不重复报错
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+    manualRefreshing = false;
+  }
 }
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -2452,9 +2490,12 @@ document.addEventListener("DOMContentLoaded", () => {
   setTimeout(syncTopbarHeight, 300);
 
   $("btnUpdate").addEventListener("click", triggerUpdate);
-  $("btnRefresh").addEventListener("click", refresh);
+  $("btnRefresh").addEventListener("click", manualRefresh);
   $("btnCheckUpdate").addEventListener("click", checkUpdate);
   $("btnSaveSettings").addEventListener("click", () => saveSettings());
+  if ($("btnSaveSettingsUpdate")) {
+    $("btnSaveSettingsUpdate").addEventListener("click", () => saveSettings("btnSaveSettingsUpdate", "settingsNote"));
+  }
   if ($("btnRegionSave")) $("btnRegionSave").addEventListener("click", () => saveSettings("btnRegionSave", "regionSaveNote"));
   if ($("btnMiguSave")) $("btnMiguSave").addEventListener("click", () => saveSettings("btnMiguSave", "miguNote"));
   if ($("btnIpModeSave")) $("btnIpModeSave").addEventListener("click", () => saveSettings("btnIpModeSave", "ipModeNote"));

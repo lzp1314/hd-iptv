@@ -92,7 +92,6 @@
   <section class="panel view" id="settingsPanel" data-view="settings" hidden>
     <div class="panel-head">
       <h2>运行设置</h2>
-      <button id="btnSaveSettings" class="btn primary">保存</button>
     </div>
     <p class="hint">
       保存后立刻生效，不用重启容器。上游按出口 IP 限频，别把「自动更新间隔」调太勤，
@@ -102,8 +101,11 @@
     </p>
     <div class="form-group">
       <div class="form-group-head">
-        <b>对外访问</b>
-        <span class="hint">面板怎么访问、播放器怎么取流、台标从哪来</span>
+        <div class="form-group-title">
+          <b>对外访问</b>
+          <span class="hint">面板怎么访问、播放器怎么取流、台标从哪来</span>
+        </div>
+        <button id="btnSaveSettings" class="btn primary mini">保存</button>
       </div>
       <div class="form cols-2">
       <label>播放方式
@@ -127,8 +129,11 @@
     </div>
     <div class="form-group">
       <div class="form-group-head">
-        <b>更新与缓存</b>
-        <span class="hint">多久更新一次、央视频什么时候更新/抽测、清单与分片缓存</span>
+        <div class="form-group-title">
+          <b>更新与缓存</b>
+          <span class="hint">多久更新一次、央视频什么时候更新/抽测、清单与分片缓存</span>
+        </div>
+        <button id="btnSaveSettingsUpdate" class="btn primary mini">保存</button>
       </div>
       <div class="form">
       <label>自动更新间隔（小时，0 关闭）
