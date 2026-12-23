@@ -736,7 +736,9 @@ function fillSettings(s) {
       } else if (isLocal) {
         // 本省官方源：按保存的省份 + 运营商去公开库拉清单，状态直接说能不能拉到
         if (!m.enabled) {
-          statusTxt = `○ 已关闭${local && local.reason ? " · " + local.reason : ""}`;
+          statusTxt = (local && local.state === "default_off")
+            ? `○ ${local.reason || "默认关闭：湖北移动已内置运营商源，本省这份与内置台重复"}`
+            : `○ 已关闭${local && local.reason ? " · " + local.reason : ""}`;
         } else if (local && local.state === "ok") {
           statusTxt = `● 正常 · 已接入 ${local.entries} 条线路，覆盖 ${local.channels_total} 个台`
             + (local.updated_at ? ` · 拉取于 ${local.updated_at}` : "");
@@ -770,7 +772,7 @@ function fillSettings(s) {
         : "";
       let detail;
       if (isLocal) {
-        detail = "按「宽带与省份」保存的省份 + 运营商，去公开清单库拉取本省运营商的单播清单；只收模板内的央视 / 卫视，和内置的湖北移动源互不影响。";
+        detail = "按「宽带与省份」保存的省份 + 运营商，去公开清单库拉取本省运营商的单播清单；只收模板内的央视 / 卫视。湖北移动已内置运营商源，本省这份与内置台重复，默认关闭，需要时可手动打开。";
       } else if (name === "运营商官方源") {
         detail = "项目内置的湖北移动清单，仅湖北移动宽带可用；其它省份 / 运营商自动跳过，不再白跑。";
       } else if (name === "官方直连") {
@@ -954,7 +956,7 @@ const MODULE_INFO = {
   "第三方聚合源": "多条公开转播线路聚合，按 latency 自动选最快的。没有单独账号配置。",
   "运营商官方源": "项目内置的湖北移动官方清单，仅湖北移动宽带可用；其它省份/运营商自动跳过。",
   "官方直连": "公开的各省广电 / 央视官方 CDN 列表（湖南卫视、浙江卫视等），与运营商单播源分开。",
-  "本省官方源": "按「宽带与省份」保存的省份 + 运营商，从公开清单库拉取本省运营商单播清单；只收模板内的央视/卫视。",
+  "本省官方源": "按「宽带与省份」保存的省份 + 运营商，从公开清单库拉取本省运营商单播清单；只收模板内的央视/卫视。湖北移动已内置运营商源，本省这份默认关闭，需要时可手动打开。",
   "少儿频道": "独立采集 CCTV-14、咪咕少儿分类、聚合列表里的少儿台与动画轮播，不依赖其它模块开关。播放在下面选地址族。",
 };
 
@@ -1107,6 +1109,10 @@ async function saveSettings(btnId = "btnSaveSettings", noteId = "settingsNote", 
       .filter((el) => !el.checked)
       .map((el) => el.closest("[data-module]")?.dataset.module)
       .filter(Boolean);
+    // 本省官方源的显式启停：湖北移动下默认关闭、可手动打开；不可用（未识别/广电）
+    // 时卡片是禁用的，不提交，保留用户之前的表态。
+    const localSwitch = document.querySelector('.builtin-module[data-module="本省官方源"] .module-switch');
+    if (localSwitch && !localSwitch.disabled) payload.local_source_on = !!localSwitch.checked;
   }
   // 地址族三态：只提交当前弹窗模块的这一项，其它表单控件一概不碰。
   if (btnId === "btnIpModeSave") {

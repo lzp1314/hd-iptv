@@ -9,7 +9,8 @@
 * **清单运行时拉，不打包进仓库** —— 上游 ``xisohi/CHINA-IPTV`` 没有 LICENSE。
 * **只认 http(s) 公网单播** —— 组播（rtp/udp）、别人路由器里的
   ``192.168.x`` udpxy 地址、只有频道名的占位清单全部丢掉，不留灰台。
-* **湖北移动跳过** —— 项目已内置 91 台的完整清单，自动拉一份重复的没意义。
+* **湖北移动默认关闭** —— 项目已内置 91 台的完整清单，自动再拉一份重复的没意义；
+  所以湖北移动下本省官方源默认关闭，但面板开关可手动打开（打开后照常拉公开库）。
 * **采集流程之外不联网** —— ``load_sources()`` 只看本地缓存文件在不在；
   真正去拉清单只在 ``run_update()`` 开头调一次 ``refresh()``，且有 24h 缓存。
   这样测试、面板、CLI 都不会因为打开这个功能而多一次外网请求。
@@ -32,6 +33,10 @@ from .ispcheck import fetch_list, is_private_host, parse_endpoints
 from .normalize import ChannelMatcher, load_channels
 
 AUTO_SOURCE_NAME = "本省自动源"
+
+# 项目已内置湖北移动的运营商官方源（91 台），公开库那份 hubei/mobile.txt 与它
+# 覆盖同一套央视/卫视。湖北移动下本省官方源默认关闭、但允许手动打开。
+DEFAULT_OFF_REGION = ("hubei", "mobile")
 
 CACHE_DIR = "auto-region"
 CACHE_TTL = 24 * 3600.0        # 清单一天拉一次就够，地址不会天天变
@@ -265,6 +270,8 @@ def status(settings) -> dict:
         state, reason = "off", "自动按省取源已关闭（到面板打开后才会拉取）"
     elif skip:
         state, reason = "skip", skip
+    elif default_off(settings, province, isp):
+        state, reason = "default_off", DEFAULT_OFF_REASON
     elif not province or not isp:
         state, reason = "unknown", "还没识别出本机宽带（或服务刚启动），识别出来后下一轮生效"
     elif cache_ok:
@@ -277,6 +284,10 @@ def status(settings) -> dict:
     if state in ("ok", "stale") and not cache_ok:
         # 清单缓存被清掉 / 换了目录：别再说「正常 0 条」
         state, reason = "none", "还没有拉取过，保存省份/运营商后点「更新此源」"
+    if state == "skip" and not skip:
+        # 旧版本把湖北移动的「默认关闭」记成了 skip：现在改成手动可开，
+        # 别让旧元数据一直盖着，开启后应显示「还没拉取过」。
+        state, reason = "none", "还没有拉取过，点「更新此源」即可拉取本省清单"
 
     return {
         "enabled": bool(settings.auto_region),
@@ -295,11 +306,26 @@ def status(settings) -> dict:
     }
 
 
+DEFAULT_OFF_REASON = "默认关闭：湖北移动已内置运营商源，本省这份与内置台重复，需要时可打开开关并保存"
+
+
+def explicitly_on(settings) -> bool:
+    """用户是否显式打开过本省官方源（面板保存开关时写入 panel.json）。"""
+    raw = settings.panel_get("local_source_on")
+    return raw is True or str(raw).strip().lower() in ("1", "true", "on", "yes")
+
+
+def default_off(settings, province: str = "", isp: str = "") -> bool:
+    """湖北移动下本省官方源默认关闭（可手动打开）；其它省份/运营商默认开启。"""
+    if not province or not isp:
+        province, isp = region_of(settings)
+    return (province, isp) == DEFAULT_OFF_REGION and not explicitly_on(settings)
+
+
 def _skip_reason(province: str, isp: str) -> str:
+    # 湖北移动不再硬跳过：它只是默认关闭（见 default_off），面板可手动打开。
     if not province or not isp:
         return "还没识别出本机宽带（或服务刚启动），本轮跳过，识别出来后下轮生效"
-    if (province, isp) == ("hubei", "mobile"):
-        return "湖北移动已内置运营商源，不重复拉"
     if isp == "broadnet":
         return "广电宽带没有公开单播清单，跳过"
     return ""
@@ -321,6 +347,10 @@ def refresh(settings, log=None, *, force: bool = False) -> Path | None:
     if reason:
         log(f"[自动源] {reason}")
         _write_meta(settings, province, isp, "skip", reason)
+        return None
+    if default_off(settings, province, isp):
+        # 湖北移动默认关闭：不联网，也不写 meta（保留用户手动打开后的历史状态）
+        log("[自动源] 湖北移动已内置运营商源，本省官方源默认关闭（可在面板打开后手动更新）")
         return None
 
     path = cache_path(settings, province, isp)
@@ -393,7 +423,7 @@ def auto_source(settings, log=None) -> dict | None:
     if not settings.auto_region:
         return None
     province, isp = region_of(settings)
-    if _skip_reason(province, isp):
+    if _skip_reason(province, isp) or default_off(settings, province, isp):
         return None
     path = cache_path(settings, province, isp)
     try:
@@ -413,6 +443,7 @@ def auto_source(settings, log=None) -> dict | None:
 
 
 __all__ = [
-    "AUTO_SOURCE_NAME", "MAX_ENTRIES", "clean_list", "region_of",
-    "cache_path", "refresh", "auto_source", "status", "channel_names_of",
+    "AUTO_SOURCE_NAME", "DEFAULT_OFF_REGION", "MAX_ENTRIES", "clean_list",
+    "region_of", "cache_path", "refresh", "auto_source", "status",
+    "channel_names_of", "default_off", "explicitly_on",
 ]

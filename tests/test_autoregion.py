@@ -1,7 +1,7 @@
 """B + C：公开转播源增量升级、按省自动取源、面板开关。全程不联网。
 
 重点守住几条边界：自动源只在采集流程里联网、组播/内网地址一律丢、
-湖北移动不重复拉、面板开关优先级正确、增量升级不碰用户自己的配置。
+湖北移动默认关闭（可手动打开）、面板开关优先级正确、增量升级不碰用户自己的配置。
 """
 
 from __future__ import annotations
@@ -139,10 +139,15 @@ class TestRegionOf(unittest.TestCase):
 
 
 class TestSkipReasons(unittest.TestCase):
-    def test_hubei_mobile_and_broadnet(self):
-        self.assertIn("内置", autoregion._skip_reason("hubei", "mobile"))
-        self.assertIn("广电", autoregion._skip_reason("anhui", "broadnet"))
+    def test_hubei_mobile_no_longer_hard_skipped(self):
+        # 湖北移动改成了「默认关闭、可手动打开」，不再是硬跳过
+        self.assertEqual(autoregion._skip_reason("hubei", "mobile"), "")
         self.assertEqual(autoregion._skip_reason("anhui", "mobile"), "")
+
+    def test_broadnet_and_unknown_skip(self):
+        self.assertIn("广电", autoregion._skip_reason("anhui", "broadnet"))
+        self.assertIn("识别", autoregion._skip_reason("", ""))
+        self.assertIn("识别", autoregion._skip_reason("hubei", ""))
 
     def test_switch_off_never_touches_network(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,12 +220,29 @@ class TestRefresh(unittest.TestCase):
                                    return_value=("央视,#genre#\nCCTV-1 综合\n", "ok")):
                 self.assertIsNone(autoregion.refresh(s))
 
-    def test_hubei_mobile_skips(self):
+    def test_hubei_mobile_default_off_no_fetch(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, s = _root(tmp, "hubei", "mobile")
+            logs: list[str] = []
             with mock.patch.object(autoregion, "fetch_list") as fetch:
-                self.assertIsNone(autoregion.refresh(s))
+                self.assertIsNone(autoregion.refresh(s, logs.append))
                 fetch.assert_not_called()
+            self.assertTrue(any("默认关闭" in x for x in logs))
+
+    def test_hubei_mobile_manual_on_fetches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, s = _root(tmp, "hubei", "mobile")
+            s.panel["local_source_on"] = True
+            text = f"央视,#genre#\nCCTV-1 综合,{AH}\n"
+            with mock.patch.object(autoregion, "fetch_list", return_value=(text, "ok")) as fetch, \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                path = autoregion.refresh(s)
+                fetch.assert_called_once()
+            self.assertIsNotNone(path)
+            st = autoregion.status(s)
+            self.assertEqual(st["state"], "ok")
+            self.assertEqual(st["entries"], 1)
+            self.assertTrue(autoregion.auto_source(s))
 
 
 class TestLoadSourcesInjection(unittest.TestCase):
@@ -522,19 +544,65 @@ class TestStatusAndMeta(unittest.TestCase):
             self.assertEqual(local["local"]["state"], "ok")
             self.assertEqual(local["local"]["entries"], 1)
 
-    def test_catalog_hubei_mobile_marks_local_builtin(self):
+    def test_catalog_hubei_mobile_local_default_off_but_openable(self):
         from iptvhd.service import _module_catalog
 
         with tempfile.TemporaryDirectory() as tmp:
-            _root(tmp, "hubei", "mobile")
-            _, s = _root(tmp, "hubei", "mobile")
+            root, s = _root(tmp, "hubei", "mobile")
+            self._templated(root)
             cat = _module_catalog(s)
             by = {b["name"]: b for b in cat["builtins"]}
             self.assertTrue(by["运营商官方源"]["available"])
             self.assertTrue(by["运营商官方源"]["enabled"])
-            self.assertFalse(by["本省官方源"]["available"])
-            self.assertIn("内置", by["本省官方源"]["skip_reason"])
-            self.assertFalse(by["本省官方源"]["enabled"])
+            # 湖北移动：本省官方源可打开（不再标不可用），但默认关闭
+            local = by["本省官方源"]
+            self.assertTrue(local["available"])
+            self.assertEqual(local["skip_reason"], "")
+            self.assertFalse(local["enabled"])
+            self.assertEqual(local["local"]["state"], "default_off")
+            self.assertIn("默认关闭", local["local"]["reason"])
+            # 没显式打开时 refresh 也不拉，也不产生缓存
+            with mock.patch.object(autoregion, "fetch_list") as fetch:
+                self.assertIsNone(autoregion.refresh(s))
+                fetch.assert_not_called()
+            self.assertIsNone(autoregion.auto_source(s))
+            # 用户手动打开并保存后：可拉取、可接入、卡片变正常
+            s.panel["local_source_on"] = True
+            local = {b["name"]: b for b in _module_catalog(s)["builtins"]}["本省官方源"]
+            self.assertTrue(local["enabled"])
+            self.assertEqual(local["local"]["state"], "none")
+            text = f"央视,#genre#\nCCTV-1 综合,{AH}\n"
+            with mock.patch.object(autoregion, "fetch_list", return_value=(text, "ok")), \
+                 mock.patch.dict(os.environ, {}, clear=True):
+                self.assertIsNotNone(autoregion.refresh(s))
+            local = {b["name"]: b for b in _module_catalog(s)["builtins"]}["本省官方源"]
+            self.assertEqual(local["local"]["state"], "ok")
+            self.assertEqual(local["local"]["entries"], 1)
+            self.assertTrue(autoregion.auto_source(s))
+
+    def test_catalog_broadnet_local_still_unavailable(self):
+        from iptvhd.service import _module_catalog
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _root(tmp, "hunan", "broadnet")
+            _, s = _root(tmp, "hunan", "broadnet")
+            local = {b["name"]: b for b in _module_catalog(s)["builtins"]}["本省官方源"]
+            self.assertFalse(local["available"])
+            self.assertIn("广电", local["skip_reason"])
+            self.assertFalse(local["enabled"])
+            self.assertFalse(autoregion.default_off(s))
+
+    def test_local_source_on_panel_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir()
+            (root / "output").mkdir()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                state = State(load_settings(root))
+                state.apply_settings({"local_source_on": True})
+                self.assertIs(load_settings(root).panel_get("local_source_on"), True)
+                state.apply_settings({"local_source_on": "0"})
+                self.assertIs(load_settings(root).panel_get("local_source_on"), False)
 
 
 if __name__ == "__main__":

@@ -324,7 +324,7 @@ def verdict(info: dict, result: dict) -> list[str]:
     if ok_rows:
         lines.append(f"结论：{where}能连上运营商入口，这条路值得接。")
         lines.append("      自动按省取源（默认开）会自己把这份清单接进来，不用手工加源；")
-        lines.append("      面板「运行设置」里可以关掉，湖北移动版已内置、不会重复接。")
+        lines.append("      面板「运行设置」里可以关掉；湖北移动已内置运营商源，本省这份默认关闭，需要时到面板手动打开。")
         return lines
 
     if isp == "broadnet":

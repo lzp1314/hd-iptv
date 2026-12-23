@@ -483,8 +483,14 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
         if module == "本省官方源":
             # 本省官方源是按需拉取：缓存还没落盘时 sources 里没有它，但模块
             # 本身仍是「开着」的，面板要显示它正在等拉取，而不是显示已关闭。
+            # 湖北移动已内置运营商源，本省这台默认关闭（可手动打开）。
+            from . import autoregion
+
             enabled = bool(
-                settings.auto_region and available and not settings.module_disabled(module)
+                settings.auto_region
+                and available
+                and not settings.module_disabled(module)
+                and not autoregion.default_off(settings)
             )
         else:
             enabled = any(bool(by_name[m].get("enabled", True)) for m in present)
