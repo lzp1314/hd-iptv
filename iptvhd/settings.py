@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import tomllib
 from dataclasses import dataclass, field
@@ -33,7 +34,9 @@ _FALSE_WORDS = {"0", "false", "off", "no", "关", "关闭", ""}
 # 就把它下面所有源一起关掉/摘掉，不会出现「列表合并了开关还是两个」的错位。
 #
 # 运营商 / 官方类来源与第三方公开源分开管理：
-#   - 运营商官方源：项目内置的湖北移动清单（hubei-mobile.m3u），仅湖北移动可用；
+#   - 湖北移动源：项目内置的湖北移动清单（hubei-mobile.m3u），仅湖北移动可用；
+#     底层采集源名仍叫「运营商官方源」（sources.toml / 环境变量 / 旧配置都沿用它），
+#     展示名从 v0.11.37 起改成「湖北移动源」，旧名由 LEGACY_MODULE_NAMES 归一；
 #   - 本省官方源：按面板保存的省份 + 运营商去公开库拉的本省运营商单播清单；
 #     湖北移动下默认关闭（与内置运营商源重复），面板可手动打开；
 #   - 第三方聚合源：各省广电 / 央视官方 CDN（「官方直连」）与公开聚合线路都是
@@ -41,8 +44,11 @@ _FALSE_WORDS = {"0", "false", "off", "no", "关", "关闭", ""}
 # 「移动IPTV-本省专用」默认关闭，不再塞进内置分组，留在「更多源」里单独开关。
 # 字典的键顺序就是面板卡片的默认展示顺序（自选订阅「选模块」清单也按这个顺序）；
 # 少儿频道不在这个字典里，前端把它排在「第三方聚合源」前。
+# 旧展示名 → 新展示名（panel.json / 订阅预设 / result.json 里的历史名字都走这里归一）
+LEGACY_MODULE_NAMES: dict[str, str] = {"运营商官方源": "湖北移动源"}
+
 BUILTIN_MODULES: dict[str, tuple[str, ...]] = {
-    "运营商官方源": ("运营商官方源",),
+    "湖北移动源": ("运营商官方源",),
     "央视频": ("综合频道", "央视官方"),
     "本省官方源": ("本省自动源", "本省官方源"),
     "咪咕视频": ("咪咕视频",),
@@ -81,6 +87,8 @@ def order_modules(names: list[str], saved: list[str] | None = None) -> list[str]
 def display_module(source_name: str) -> str:
     """底层源名 → 面板展示的模块名。不在内置模块里的源原样返回。"""
     name = str(source_name or "").strip()
+    # 旧展示名（「运营商官方源」）先归一成新名，旧配置、旧订阅、旧结果不用迁移
+    name = LEGACY_MODULE_NAMES.get(name, name)
     for module, members in BUILTIN_MODULES.items():
         if name == module or name in members:
             return module
@@ -89,8 +97,9 @@ def display_module(source_name: str) -> str:
 
 # 自选订阅预设（/playlist.m3u?sub=<预设id>）里模块的短键：内置模块 + 少儿固定，
 # 其余源（自定义源 / 更多源）用 ``x:<名称>``，避免和英文短键撞名。
+# 「湖北移动源」沿用旧短键 official，已有预设 / 链接不受改名影响。
 MODULE_KEYS: dict[str, str] = {
-    "运营商官方源": "official",
+    "湖北移动源": "official",
     "本省官方源": "local",
     "央视频": "ysp",
     "咪咕视频": "migu",
@@ -115,7 +124,8 @@ def token_module(token: str) -> str:
     if not t:
         return ""
     if t.startswith("x:"):
-        return t[2:].strip()
+        # 旧预设可能写成 x:运营商官方源，同样按展示名归一
+        return display_module(t[2:].strip())
     if t in KEY_MODULES:
         return KEY_MODULES[t]
     if t in LEGACY_MODULE_KEYS:
@@ -133,15 +143,15 @@ def module_members(module: str) -> tuple[str, ...]:
 # ipv4 / ipv6 = 该模块只走这一族。存 panel.json 的 module_ip_mode 字典里。
 IP_MODES = ("auto", "ipv4", "ipv6")
 
-# 运营商官方源的下发地址是 [2409:...] 这类 IPv6 边缘，只允许 auto / ipv6；
+# 湖北移动源的下发地址是 [2409:...] 这类 IPv6 边缘，只允许 auto / ipv6；
 # 面板上给它选 ipv4 会被归一化掉，避免把湖北本省源直接搞废。
-IPV4_FORBIDDEN_MODULES = frozenset({"运营商官方源"})
+IPV4_FORBIDDEN_MODULES = frozenset({"湖北移动源"})
 
 # 环境变量按模块名给默认值，面板里改过的值优先（对齐 pad_mode / auto_switch 的优先级）
 MODULE_IP_ENV = {
     "央视频": "HDIPTV_YSP_IP_MODE",
     "咪咕视频": "HDIPTV_MIGU_IP_MODE",
-    "运营商官方源": "HDIPTV_OFFICIAL_IP_MODE",
+    "湖北移动源": "HDIPTV_OFFICIAL_IP_MODE",
     "第三方聚合源": "HDIPTV_AGG_IP_MODE",
     # 少儿频道是独立采集模块，也要能单独选地址族（它自己抓央视频/咪咕/聚合三路）
     "少儿频道": "HDIPTV_KIDS_IP_MODE",
@@ -437,7 +447,7 @@ def coerce_panel(raw: dict) -> dict:
             for x in raw_list:
                 if not isinstance(x, str):
                     continue
-                name = x.strip()[:64]
+                name = display_module(x.strip()[:64])
                 if name and name not in order:
                     order.append(name)
                 if len(order) >= 32:
@@ -643,7 +653,7 @@ class Settings:
         raw = self.panel_get("module_order")
         if not isinstance(raw, list):
             return []
-        return [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
+        return [display_module(str(x).strip()) for x in raw if isinstance(x, str) and str(x).strip()]
 
     @property
     def ysp_times(self) -> list[str]:
@@ -850,6 +860,63 @@ class Settings:
     @property
     def allow_unknown(self) -> bool:
         return bool(self.get("probe", "allow_unknown_resolution", False))
+
+    # ---- 第三方聚合源专属门槛（v0.11.37 起，比全局门槛宽松） ----
+    # 聚合源是外部公开清单：很多台只有 720P / 480P 甚至不标分辨率，线路速率也
+    # 普遍低于官方源。套全局 720P + 0.7 比例门槛会把大半频道整台筛没，只剩几个台。
+    # 这里单独放宽：排序仍按画质/速率排，慢的只当备用线路，不会顶掉好线路。
+    def _agg_num(self, env: str, key: str, default, cast):
+        raw = os.environ.get(env)
+        if raw is None or not str(raw).strip():
+            raw = self.get("probe", key, default)
+        try:
+            return cast(raw)
+        except (TypeError, ValueError):
+            return cast(default)
+
+    @property
+    def agg_allow_unknown(self) -> bool:
+        """聚合源允许分辨率未知的流（默认允许）。"""
+        raw = os.environ.get("HDIPTV_AGG_ALLOW_UNKNOWN")
+        if raw is not None and str(raw).strip():
+            return as_bool(raw)
+        return as_bool(self.get("probe", "agg_allow_unknown_resolution", True))
+
+    @property
+    def agg_min_height(self) -> int:
+        """聚合源画质下限（默认 480P；全局是 720P）。"""
+        raw = self._agg_num("HDIPTV_AGG_MIN_HEIGHT", "agg_min_height", 480, float)
+        return max(0, int(raw))
+
+    @property
+    def agg_min_speed_mbps(self) -> float:
+        """聚合源最低速率（默认 0.3 Mbps；全局是 0.8）。"""
+        raw = self._agg_num("HDIPTV_AGG_MIN_SPEED", "agg_min_speed_mbps", 0.3, float)
+        return max(0.0, raw)
+
+    @property
+    def agg_speed_ratio(self) -> float:
+        """聚合源速率门槛占该档画质所需带宽的比例（默认 0.35；全局是 0.7）。"""
+        raw = self._agg_num("HDIPTV_AGG_SPEED_RATIO", "agg_speed_ratio", 0.35, float)
+        return min(1.0, max(0.15, raw))
+
+    @property
+    def agg_max_per_channel(self) -> int:
+        """聚合源每个频道保留几条线路（默认 6；全局是 4）。"""
+        raw = self._agg_num("HDIPTV_AGG_MAX_PER_CHANNEL", "agg_max_per_channel", 6, int)
+        return max(1, min(16, raw))
+
+    @property
+    def agg_concurrency(self) -> int:
+        """聚合源探测并发（默认 48；全局是 24）。一千多条候选按 24 并发跑不完预算。"""
+        raw = self._agg_num("HDIPTV_AGG_CONCURRENCY", "agg_concurrency", 48, int)
+        return max(1, min(128, raw))
+
+    @property
+    def agg_probe_budget(self) -> float:
+        """聚合源探测预算保底（秒，默认 360；全局总预算 210 会被一千多条撑满）。"""
+        raw = self._agg_num("HDIPTV_AGG_PROBE_BUDGET", "agg_probe_budget", 360.0, float)
+        return max(0.0, raw)
 
     @property
     def failover(self) -> bool:
@@ -1590,3 +1657,86 @@ def append_public_sources(path: Path) -> bool:
     except OSError:
         return False
     return block == PUBLIC_SOURCES_BLOCK
+
+
+# v0.11.37 清理出厂模板里没用的 5 条占位/重复源：
+#   - 本地源目录：和内置湖北移动清单重复
+#   - 我的订阅：url 为空
+#   - 示例：某省卫视 / 示例JSON接口 / 示例网页抽取：example.com 假地址的样板
+# 只删「还是出厂原样」的块（同时命中源名与默认特征），用户改过的、自己加的源不动。
+_PRUNE_SOURCES_MARKER = "# hd-iptv: prune-demo-sources-v1"
+_PLACEHOLDER_SOURCES = {
+    "本地源目录": 'path = "config/local"',
+    "我的订阅": 'url = ""',
+    "示例：某省卫视": "cdn.example.com",
+    "示例JSON接口": "example.com/api/channels",
+    "示例网页抽取": "example.com/live",
+}
+
+
+def prune_demo_sources(path: Path) -> bool:
+    """从默认模板沿用的 sources.toml 里删掉 5 条占位源（只做一次）。
+
+    宿主机挂载的旧 sources.toml 不会随镜像更新，所以这里在加载时就地清理。
+    靠独立标记只跑一次：用户以后自己想加回来，不会被反复删掉。
+    """
+    path = Path(path)
+    if not path.exists():
+        return False
+    try:
+        current = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    if _PRUNE_SOURCES_MARKER in current:
+        return False
+    if _NEW_SOURCES_MARKER not in current:
+        # 不是出厂模板（用户自建的精简配置）：一个字不动
+        return False
+
+    lines = current.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.strip() == "[[source]]"]
+    drop = [False] * len(lines)
+    removed = 0
+    for n, i in enumerate(starts):
+        j = starts[n + 1] if n + 1 < len(starts) else len(lines)
+        block = "\n".join(lines[i:j])
+        match = re.search(r'^name\s*=\s*"([^"]+)"', block, re.M)
+        name = match.group(1) if match else ""
+        sig = _PLACEHOLDER_SOURCES.get(name)
+        if not sig or sig not in block:
+            continue
+        # 连块上方紧挨着的注释一起删掉，避免留下无主的说明文字
+        start = i
+        k = i - 1
+        while k >= 0 and lines[k].lstrip().startswith("#"):
+            start = k
+            k -= 1
+        for idx in range(start, j):
+            drop[idx] = True
+        removed += 1
+
+    if removed:
+        kept: list[str] = []
+        for idx, line in enumerate(lines):
+            if drop[idx]:
+                continue
+            # 连续空行压成一个
+            if not line.strip() and kept and not kept[-1].strip():
+                continue
+            kept.append(line)
+        body = "\n".join(kept).rstrip()
+        text = (
+            body
+            + "\n\n"
+            + f"{_PRUNE_SOURCES_MARKER} —— v0.11.37 起清掉出厂模板里没用的占位源"
+            + "（本地源目录 / 我的订阅 / 三个示例），标记后不再重复处理。\n"
+        )
+    else:
+        text = current.rstrip() + f"\n\n{_PRUNE_SOURCES_MARKER}\n"
+    try:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        return False
+    return removed > 0

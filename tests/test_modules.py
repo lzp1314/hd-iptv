@@ -103,8 +103,9 @@ class TestModuleSettings(unittest.TestCase):
     def test_builtin_module_members_are_folded_into_one_switch(self):
         from iptvhd.settings import BUILTIN_MODULES, display_module, module_members
 
-        # 运营商官方源、本省官方源各自独立；官方直连并入「第三方聚合源」（v0.11.36）
-        self.assertEqual(display_module("运营商官方源"), "运营商官方源")
+        # 湖北移动源（底层源名仍是「运营商官方源」，旧展示名自动归一）；官方直连并入「第三方聚合源」
+        self.assertEqual(display_module("湖北移动源"), "湖北移动源")
+        self.assertEqual(display_module("运营商官方源"), "湖北移动源")
         self.assertEqual(display_module("官方直连"), "第三方聚合源")
         self.assertEqual(display_module("本省自动源"), "本省官方源")
         self.assertEqual(display_module("本省官方源"), "本省官方源")
@@ -117,10 +118,10 @@ class TestModuleSettings(unittest.TestCase):
         self.assertEqual(display_module("咪咕视频"), "咪咕视频")
         # 非内置源原样返回
         self.assertEqual(display_module("浙江广电"), "浙江广电")
-        self.assertEqual(module_members("运营商官方源"), ("运营商官方源",))
+        self.assertEqual(module_members("湖北移动源"), ("运营商官方源",))
         self.assertIn("官方直连", module_members("第三方聚合源"))
         self.assertEqual(list(BUILTIN_MODULES), [
-            "运营商官方源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源",
+            "湖北移动源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源",
         ])
 
     def test_catalog_exposes_builtins_and_folds_members(self):
@@ -131,7 +132,7 @@ class TestModuleSettings(unittest.TestCase):
         catalog = _module_catalog(project())
         self.assertEqual(
             [b["name"] for b in catalog["builtins"]],
-            ["运营商官方源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源"],
+            ["湖北移动源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源"],
         )
         names = {o["name"] for o in catalog["others"]}
         self.assertNotIn("源A", {m for b in catalog["builtins"] for m in b["members"]})
@@ -158,7 +159,7 @@ class TestModuleOrder(unittest.TestCase):
     """模块卡片拖拽排序：默认顺序 + panel.json 的 module_order 自定义顺序。"""
 
     DEFAULT = [
-        "运营商官方源", "央视频", "本省官方源", "咪咕视频", "少儿频道", "第三方聚合源",
+        "湖北移动源", "央视频", "本省官方源", "咪咕视频", "少儿频道", "第三方聚合源",
     ]
 
     def test_default_order_puts_kids_before_aggregate(self):
@@ -191,17 +192,17 @@ class TestModuleOrder(unittest.TestCase):
         self.assertEqual(s.module_order, [])
         self.assertEqual(_module_catalog(s)["order"], self.DEFAULT)
         self.assertEqual([b["name"] for b in _module_catalog(s)["builtins"]], [
-            "运营商官方源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源",
+            "湖北移动源", "央视频", "本省官方源", "咪咕视频", "第三方聚合源",
         ])
         s.panel["module_order"] = ["第三方聚合源", "少儿频道", "央视频", "已不存在的模块"]
         cat = _module_catalog(s)
         # 内置卡片按保存顺序排；少儿频道数据在 catalog["kids"]，不出现在 builtins 里
         self.assertEqual([b["name"] for b in cat["builtins"]], [
-            "第三方聚合源", "央视频", "运营商官方源", "本省官方源", "咪咕视频",
+            "第三方聚合源", "央视频", "湖北移动源", "本省官方源", "咪咕视频",
         ])
         # order 是前端排卡片用的完整顺序（含少儿频道），未知名字被丢掉、没列到的补在后面
         self.assertEqual(cat["order"], [
-            "第三方聚合源", "少儿频道", "央视频", "运营商官方源", "本省官方源", "咪咕视频",
+            "第三方聚合源", "少儿频道", "央视频", "湖北移动源", "本省官方源", "咪咕视频",
         ])
 
     def test_write_panel_persists_order_and_reload_keeps_it(self):
@@ -211,16 +212,17 @@ class TestModuleOrder(unittest.TestCase):
         s = project()
         write_panel(s.panel_path, {"module_order": ["咪咕视频", "运营商官方源"]})
         reloaded = load_settings(s.root)
-        self.assertEqual(reloaded.module_order, ["咪咕视频", "运营商官方源"])
+        self.assertEqual(reloaded.module_order, ["咪咕视频", "湖北移动源"])
+        # 旧名写进 panel.json 也会自动归一到新名
         self.assertEqual(
             [b["name"] for b in _module_catalog(reloaded)["builtins"]][:2],
-            ["咪咕视频", "运营商官方源"],
+            ["咪咕视频", "湖北移动源"],
         )
-        self.assertEqual(_module_catalog(reloaded)["order"][:2], ["咪咕视频", "运营商官方源"])
+        self.assertEqual(_module_catalog(reloaded)["order"][:2], ["咪咕视频", "湖北移动源"])
         # 只提交顺序不会顺手清掉 panel.json 里的其它项
         write_panel(s.panel_path, {"hidden": ["某台"]})
         again = load_settings(s.root)
-        self.assertEqual(again.module_order, ["咪咕视频", "运营商官方源"])
+        self.assertEqual(again.module_order, ["咪咕视频", "湖北移动源"])
         self.assertEqual(again.panel_get("hidden"), ["某台"])
         # 恢复默认：空列表 = 回到默认顺序
         write_panel(s.panel_path, {"module_order": []})

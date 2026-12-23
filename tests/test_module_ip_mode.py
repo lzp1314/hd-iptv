@@ -37,6 +37,8 @@ class CoerceTest(unittest.TestCase):
             self.assertEqual(coerce_ip_mode(mode), "auto")
 
     def test_official_source_cannot_be_ipv4(self):
+        self.assertEqual(coerce_ip_mode("ipv4", "湖北移动源"), "auto")
+        # 旧名「运营商官方源」同样归一后受同一限制
         self.assertEqual(coerce_ip_mode("ipv4", "运营商官方源"), "auto")
 
     def test_split_modules_allow_ipv4(self):
@@ -52,12 +54,13 @@ class CoerceTest(unittest.TestCase):
         raw = {"module_ip_mode": {
             "央视频": "ipv6",
             "综合频道": "ipv4",          # 底层名 → 归一到央视频，覆盖上面的值
-            "运营商官方源": "ipv4",       # 被打回 auto
+            "运营商官方源": "ipv4",       # 旧名 → 归一到湖北移动源，被打回 auto
             "未知模块": "xxx",
         }}
         out = coerce_panel(raw)["module_ip_mode"]
         self.assertEqual(out["央视频"], "ipv4")
-        self.assertEqual(out["运营商官方源"], "auto")
+        self.assertEqual(out["湖北移动源"], "auto")
+        self.assertNotIn("运营商官方源", out)
         self.assertEqual(out["未知模块"], "auto")
 
 
@@ -88,6 +91,7 @@ class SettingsTest(unittest.TestCase):
     def test_env_ipv4_for_official_ignored(self):
         with mock.patch.dict(os.environ, {"HDIPTV_OFFICIAL_IP_MODE": "ipv4"}, clear=True):
             s = Settings(root=Path("."), data={})
+            self.assertEqual(s.module_ip_mode("湖北移动源"), "auto")
             self.assertEqual(s.module_ip_mode("运营商官方源"), "auto")
 
     def test_legacy_ysp_ipv4_compat(self):

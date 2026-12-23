@@ -773,10 +773,10 @@ function fillSettings(s) {
       let detail;
       if (isLocal) {
         detail = "按「宽带与省份」保存的省份 + 运营商，去公开清单库拉取本省运营商的单播清单；只收模板内的央视 / 卫视。湖北移动已内置运营商源，本省这份与内置台重复，默认关闭，需要时可手动打开。";
-      } else if (name === "运营商官方源") {
+      } else if (name === "湖北移动源") {
         detail = "项目内置的湖北移动清单，仅湖北移动宽带可用；其它省份 / 运营商自动跳过，不再白跑。";
       } else if (name === "第三方聚合源") {
-        detail = "官方直连（各省广电 / 央视官方 CDN，如湖南卫视、浙江卫视）与多条公开聚合线路合并管理；同一台的多条线路一起探测、去重、择优。";
+        detail = "官方直连与多条公开聚合线路合并管理；对聚合源放宽画质 / 速率门槛，优先凑齐央视 + 卫视（低速线路排后面当备用），扫到的其它频道符合条件也保留；同一台多线路一起探测、去重、择优。";
       } else {
         detail = members.length
           ? `包含底层源：${members.map(esc).join("、")}`
@@ -953,8 +953,8 @@ function syncCustomMainSwitches(s) {
 const MODULE_INFO = {
   "咪咕视频": "央视 / 卫视 / 体育等频道，播放时现换一张有效地址。账号与画质在下面单独保存。",
   "央视频": "央视与卫视的官方公开频道，匿名取流。会员频道登录暂未内置。",
-  "第三方聚合源": "官方直连（各省广电 / 央视官方 CDN）与多条公开聚合线路合并管理，按画质和延迟自动选最快的。没有单独账号配置。",
-  "运营商官方源": "项目内置的湖北移动官方清单，仅湖北移动宽带可用；其它省份/运营商自动跳过。",
+  "第三方聚合源": "官方直连与多条公开聚合线路合并管理；聚合源放宽画质/速率门槛，优先凑齐央视 + 卫视，其它频道符合条件也保留，按画质和延迟自动选最快的。没有单独账号配置。",
+  "湖北移动源": "项目内置的湖北移动官方清单，仅湖北移动宽带可用；其它省份/运营商自动跳过。",
   "本省官方源": "按「宽带与省份」保存的省份 + 运营商，从公开清单库拉取本省运营商单播清单；只收模板内的央视/卫视。湖北移动已内置运营商源，本省这份默认关闭，需要时可手动打开。",
   "少儿频道": "独立采集 CCTV-14、咪咕少儿分类、聚合列表里的少儿台与动画轮播，不依赖其它模块开关。播放在下面选地址族。",
 };
@@ -973,13 +973,13 @@ function openModuleModal(name) {
   const channels = builtin.channels || {};
   if ($("moduleModalTitle")) $("moduleModalTitle").textContent = name + " · 配置";
 
-  // 地址族三态回填；运营商官方源的下发地址是 IPv6 边缘，隐藏「仅 IPv4」
+  // 地址族三态回填；湖北移动源的下发地址是 IPv6 边缘，隐藏「仅 IPv4」
   const modes = (settings && settings.module_ip_mode) || {};
   const mode = modes[name] || "auto";
   const v4Input = $("setIpModeV4");
-  if (v4Input) v4Input.closest("label").hidden = name === "运营商官方源";
+  if (v4Input) v4Input.closest("label").hidden = name === "湖北移动源";
   const radios = document.querySelectorAll('input[name="ipMode"]');
-  radios.forEach((el) => { el.checked = el.value === (mode === "ipv4" && name === "运营商官方源" ? "auto" : mode); });
+  radios.forEach((el) => { el.checked = el.value === (mode === "ipv4" && name === "湖北移动源" ? "auto" : mode); });
   if ($("ipModeNote")) $("ipModeNote").hidden = true;
   // 央视频专有说明：地址族只管 NAS 取清单走哪一族，跟盒子自己的网络无关。
   // 出口 IPv4 被央视频单独限流时（实测：v4 取清单一律 403、v6 正常），
@@ -2355,7 +2355,7 @@ function newCustomSubId() {
 }
 
 // 可供自选订阅挑选的模块清单：固定模块顺序和面板卡片一致（按后端的 catalog.order：
-// 默认是 运营商官方源 → 央视频 → 本省官方源 → 咪咕视频 → 少儿频道 → 第三方聚合源，
+// 默认是 湖北移动源 → 央视频 → 本省官方源 → 咪咕视频 → 少儿频道 → 第三方聚合源，
 // 官方直连已并入第三方聚合源；面板拖拽排序后跟着变），之后是自定义源 → 更多源
 function customSubModules() {
   const cat = (settings && settings.modules) || {};

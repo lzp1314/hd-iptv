@@ -50,7 +50,7 @@ def _row(name: str, group: str, custom: bool = False, source: str = "") -> dict:
 RESULT = {
     "generated_at": "2026-12-22 14:00:00",
     "channels": [
-        _row("CCTV-1", "运营商官方源", source="运营商官方源"),
+        _row("CCTV-1", "湖北移动源", source="运营商官方源"),
         _row("CCTV-1", "央视频", source="综合频道"),
         _row("CCTV-2", "官方直连", source="官方直连"),
         _row("浙江卫视", "本省官方源", source="本省自动源"),
@@ -76,7 +76,10 @@ class TestModuleToken(unittest.TestCase):
         self.assertEqual(module_token("浙江广电"), "x:浙江广电")
 
     def test_token_to_module(self):
-        self.assertEqual(token_module("official"), "运营商官方源")
+        self.assertEqual(token_module("official"), "湖北移动源")
+        # 旧展示名「运营商官方源」自动归一到新名「湖北移动源」
+        self.assertEqual(token_module("运营商官方源"), "湖北移动源")
+        self.assertEqual(token_module("x:运营商官方源"), "湖北移动源")
         # direct 是旧「官方直连」的短键，保留为别名：旧预设照旧可用，落到聚合源整组
         self.assertEqual(token_module("direct"), "第三方聚合源")
         self.assertEqual(token_module("agg"), "第三方聚合源")
@@ -374,7 +377,8 @@ class TestCustomSubscriptionHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         cat = json.loads(body)["settings"]["modules"]
         keys = {b["name"]: b["key"] for b in cat["builtins"]}
-        self.assertEqual(keys["运营商官方源"], "official")
+        self.assertEqual(keys["湖北移动源"], "official")
+        self.assertNotIn("运营商官方源", keys)   # v0.11.37 改名，旧名不再单独出现
         self.assertEqual(keys["第三方聚合源"], "agg")
         self.assertNotIn("官方直连", keys)   # 已并入第三方聚合源，不再单列卡片
         self.assertEqual(keys["本省官方源"], "local")

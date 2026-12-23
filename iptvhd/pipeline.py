@@ -23,6 +23,7 @@ from .settings import (
     Settings,
     append_public_sources,
     display_module,
+    prune_demo_sources,
     upgrade_channels,
     upgrade_sources,
 )
@@ -43,7 +44,7 @@ def _noop(_: str) -> None:
 # 日志按模块分区，面板可以按模块看，互不挤压。
 # --------------------------------------------------------------------------- #
 # 处理顺序：官方源先串行慢探（不占并发池），其余按这个顺序逐个模块跑完。
-_MODULE_ORDER = ("运营商官方源", "央视频", "咪咕视频", "第三方聚合源", "少儿频道")
+_MODULE_ORDER = ("湖北移动源", "央视频", "咪咕视频", "第三方聚合源", "少儿频道")
 # 每个模块探测预算的保底秒数（条数再少也给它这么多，保证小源能探完）
 _MODULE_BUDGET_FLOOR = 60.0
 
@@ -282,7 +283,7 @@ def load_sources(settings: Settings, log: Logger | None = None) -> list[dict]:
             if str(item.get("name") or "").strip() != "运营商官方源":
                 continue
             if item.get("enabled", True) and log:
-                log(f"[源] 运营商官方源仅湖北移动可用，当前宽带为 {where}，本轮自动跳过")
+                log(f"[源] 湖北移动源仅湖北移动可用，当前宽带为 {where}，本轮自动跳过")
             item["enabled"] = False
 
     # 面板关掉的模块就地标成 disabled：build_collectors 会跳过它，不采集；
@@ -383,7 +384,7 @@ def _extract_measure(streams: list, settings: Settings) -> None:
 
 
 def _official_log_line(
-    stream: Stream, elapsed: float | None, done: int, total: int, module: str = "运营商官方源",
+    stream: Stream, elapsed: float | None, done: int, total: int, module: str = "湖北移动源",
 ) -> str:
     """官方源串行探测的逐条日志。
 
@@ -520,7 +521,7 @@ def _assign_all(
 
 def _module_channels(
     streams: list[Stream], max_streams: int, log: Logger,
-    template: list | None = None,
+    template: list | None = None, agg_max_streams: int | None = None,
 ) -> list[Channel]:
     """按源条目拆成独立模块，模块内再按频道名聚合线路。
 
@@ -543,9 +544,13 @@ def _module_channels(
 
     out: list[Channel] = []
     for module in sorted(grouped):
+        # 聚合源每台多留几条备用线（慢线路排在后面），其它模块沿用全局上限
+        limit = max_streams
+        if agg_max_streams and module == "第三方聚合源":
+            limit = max(max_streams, int(agg_max_streams))
         for name in sorted(grouped[module], key=sort_key):
             ch = Channel(name=name, group=module, streams=grouped[module][name])
-            ch.accept(max_streams)
+            ch.accept(limit)
             out.append(ch)
     names = "、".join(sorted(grouped)[:8])
     log(f"[分组] {len(out)} 个频道分布在 {len(grouped)} 个源模块：{names}")
@@ -576,11 +581,21 @@ def _filter_reason(s: Stream, settings: Settings) -> str:
     """这条流没进最终列表的原因；能通过返回空串。_filter 与分模块台账共用同一口径。"""
     if not s.ok:
         return "探测未通过"
-    min_h = settings.min_height
+    # 第三方聚合源用自己那套更宽松的门槛：外部公开清单里 720P 以下、不标分辨率、
+    # 速率偏低是常态，套全局门槛会把大半频道整台筛没。排序仍按画质/速率排，
+    # 慢线路只会排在后面当备用。
+    agg = display_module(s.source or "") == "第三方聚合源"
+    if agg:
+        min_h = settings.agg_min_height
+        min_speed = settings.agg_min_speed_mbps
+        allow_unknown = settings.agg_allow_unknown
+        ratio = settings.agg_speed_ratio
+    else:
+        min_h = settings.min_height
+        min_speed = settings.min_speed_mbps
+        allow_unknown = settings.allow_unknown
+        ratio = settings.speed_ratio
     max_h = settings.max_height
-    min_speed = settings.min_speed_mbps
-    allow_unknown = settings.allow_unknown
-    ratio = settings.speed_ratio
     if _migu_pid(s.slug):
         # 官方现换票源：游客档只有 540P，套 720P 门槛会被整批筛掉。
         # 门槛是给第三方聚合源设的——一条稳的官方 540P 比标 720P 却
@@ -674,8 +689,9 @@ def _drop_shared_endpoints(streams: list[Stream], log: Logger) -> int:
 def _probe_candidates(
     candidates: list[Stream], client, settings: Settings, log: Logger,
     *, module: str = "", budget: float | None = None,
+    concurrency: int | None = None, priority: set[str] | None = None,
 ) -> None:
-    """探测一个模块的候选，分两拨打：普通源并发，运营商官方源串行。
+    """探测一个模块的候选，分两拨打：普通源并发，官方源串行。
 
     官方源（移动/电信 IPTV 的 ``1700xxxxxx`` 账号）按出口 IP 记账，并发几十条
     清单请求就会被限成「302 无限循环」，之后连单条都取不到。所以两拨必须分开，
@@ -683,11 +699,19 @@ def _probe_candidates(
 
     ``budget`` 传这个模块自己的探测预算（秒）；不传沿用全局 ``probe_budget``。
     预算到点没轮到的流由 :func:`probe_many` 标为「预算截断」，和单条超时区分开。
+
+    ``concurrency`` 给单个模块单独指定并发（默认用全局 ``concurrency``）。
+    ``priority`` 是频道名集合（模板里的央视 / 卫视）：聚合源候选多、预算有限时
+    先把这些台排前面探测，保证模板频道尽量凑齐，预算不够也先保它们。
     """
     tag = f"探测·{module}" if module else "探测"
     eff_budget = float(settings.probe_budget if budget is None else budget)
+    eff_conc = max(1, int(concurrency if concurrency is not None else settings.concurrency))
     official = [s for s in candidates if s.trusted]
     others = [s for s in candidates if not s.trusted]
+    if priority and others:
+        # sorted 是稳定排序：模板频道排前面，同组内保持原采集顺序
+        others = sorted(others, key=lambda s: 0 if (s.channel or "") in priority else 1)
 
     if others:
         if eff_budget <= 0.05:
@@ -698,7 +722,7 @@ def _probe_candidates(
             log(f"[{tag}] 预算已用完，{len(others)} 条未探测（按不可用处理）")
         else:
             log(
-                f"[{tag}] 开始并发探测 {len(others)} 条（并发 {settings.concurrency}，"
+                f"[{tag}] 开始并发探测 {len(others)} 条（并发 {eff_conc}，"
                 f"单条上限 {settings.probe_timeout:.0f}s，本模块预算 {eff_budget:.0f}s）"
             )
 
@@ -713,7 +737,7 @@ def _probe_candidates(
             probe_many(
                 others,
                 client,
-                concurrency=settings.concurrency,
+                concurrency=eff_conc,
                 sample_bytes=settings.sample_bytes,
                 per_stream_timeout=settings.probe_timeout,
                 budget=eff_budget,
@@ -737,7 +761,7 @@ def _probe_candidates(
 
         def on_line(stream: Stream, elapsed: float | None, done: int, total: int) -> None:
             # 每条都留一行：面板上「卡住不动」的时候，唯一能定位问题台的信息就是它。
-            log(_official_log_line(stream, elapsed, done, total, module or "运营商官方源"))
+            log(_official_log_line(stream, elapsed, done, total, module or "湖北移动源"))
 
         def on_official(done: int, total: int) -> None:
             if done == total:
@@ -764,11 +788,16 @@ def _probe_candidates(
 def _probe_by_module(
     candidates: list[Stream], client, settings: Settings, log: Logger,
     modules: list[str], ledgers: dict[str, dict] | None = None,
+    *, priority: set[str] | None = None,
 ) -> None:
     """按模块顺序逐个探测，每个模块拿自己那份预算。
 
     模块之间串行、模块内沿用全局并发数：总并发不放大（不更容易触发上游限流），
     而小源的份额有保底，不会被排在前面的千条大源全部吃掉。
+
+    第三方聚合源例外：候选上千条、模板频道要尽量凑齐，所以给它单独的更高并发
+    （``agg_concurrency``）和预算保底（``agg_probe_budget``），并把模板频道排在
+    探测队列前面。
     """
     by_mod: dict[str, list[Stream]] = {}
     for s in candidates:
@@ -787,12 +816,21 @@ def _probe_by_module(
         if not rows:
             continue
         t0 = time.monotonic()
+        is_agg = m == "第三方聚合源"
+        conc = settings.agg_concurrency if is_agg else None
         if m in budgets:
             remaining = max(0.0, total_budget - (time.monotonic() - started)) if total_budget > 0 else budgets[m]
             share = min(budgets[m], remaining)
         else:
             share = None  # 只有官方源这种串行慢探的模块，不占并发预算
-        _probe_candidates(rows, client, settings, log, module=m, budget=share)
+        if is_agg and total_budget > 0:
+            agg_budget = float(settings.agg_probe_budget)
+            if agg_budget > 0:
+                share = max(float(share or 0.0), agg_budget)
+        _probe_candidates(
+            rows, client, settings, log, module=m, budget=share,
+            concurrency=conc, priority=priority if is_agg else None,
+        )
         if ledgers is not None and m in ledgers:
             ledgers[m]["probe_budget"] = round(float(share or 0.0), 1)
             ledgers[m]["probe_elapsed"] = round(time.monotonic() - t0, 2)
@@ -914,6 +952,7 @@ def _merge_module_result(
     新采到的；其余模块一个字段都不动。返回合并后的频道和上一轮的 report，
     供调用方把统计数字也合并回去（面板的统计卡不能因为只更了一个源就归零）。
     """
+    module = display_module(module)
     prev = load_result(settings) or {}
     prev_report = prev.get("report") or {}
     kept = [
@@ -1033,6 +1072,8 @@ def run_update(
         log(f"[源] 旧版默认采集源已换成新版（含官方直连）：{settings.sources_file}")
     if append_public_sources(settings.sources_file):
         log("[源] 已补上两条公开转播源（你原有的配置未改动，标记后不再重复添加）")
+    if prune_demo_sources(settings.sources_file):
+        log("[源] 已清掉模板里没用的占位源（本地源目录 / 我的订阅 / 三个示例）")
     if settings.config_upgraded:
         log("[配置] 画质上限已从 1080 放开到 4K —— 官方源常常只有 4K 一路")
 
@@ -1174,7 +1215,12 @@ def run_update(
             proxy=settings.proxy,
         )
         # 按模块顺序逐个探测，每个模块一份自己的预算（小源不会被大源挤掉）
-        _probe_by_module(candidates, client, settings, log, module_names, ledgers)
+        # 模板里的频道名集合传给聚合源：预算有限时优先探央视 / 卫视，尽量凑齐
+        priority_names = {ch.name for ch in template}
+        _probe_by_module(
+            candidates, client, settings, log, module_names, ledgers,
+            priority=priority_names,
+        )
     else:
         for s in candidates:
             s.ok = True
@@ -1221,7 +1267,9 @@ def run_update(
     log(
         f"[过滤] 可用 {len(alive)} 条"
         f"（画质 {settings.min_height}~{settings.max_height}P，"
-        f"速率门槛为该档画质的 70%、最低 {settings.min_speed_mbps}Mbps）"
+        f"速率门槛为该档画质的 {int(settings.speed_ratio * 100)}%、最低 {settings.min_speed_mbps}Mbps；"
+        f"第三方聚合源放宽为 {settings.agg_min_height}P 起、"
+        f"{int(settings.agg_speed_ratio * 100)}% / {settings.agg_min_speed_mbps}Mbps 起、允许分辨率未知）"
     )
 
     routed_official, routed_plain = _route_through_relay(alive)
@@ -1233,7 +1281,10 @@ def run_update(
 
     # 按源条目分组输出：每个模块一个 group，模块内同名频道的多条线路聚在一起
     # 走同一条频道级地址，点播失败时只在这个模块内部换线，不串到别的模块。
-    channels = _module_channels(alive, settings.max_per_channel, log, template=template)
+    channels = _module_channels(
+        alive, settings.max_per_channel, log, template=template,
+        agg_max_streams=settings.agg_max_per_channel,
+    )
     for ch in channels:
         _ledger(display_module(ch.group))["channels"] += 1
     _carry_over(settings, channels, log)

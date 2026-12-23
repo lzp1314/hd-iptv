@@ -417,7 +417,7 @@ def _region_scope(settings: Settings, module: str) -> tuple[bool, str]:
     from . import autoregion
     from . import region as region_mod
 
-    if module == "运营商官方源":
+    if module == "湖北移动源":
         province, isp = autoregion.region_of(settings)
         if province and isp and (province, isp) != ("hubei", "mobile"):
             where = " · ".join(
@@ -436,7 +436,7 @@ def _region_scope(settings: Settings, module: str) -> tuple[bool, str]:
 def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     """面板「数据源」页的模块清单：内置大类 + 更多源。
 
-    内置大类（咪咕视频 / 央视频 / 第三方聚合源 / 运营商官方源）置顶，点开可展开
+    内置大类（咪咕视频 / 央视频 / 第三方聚合源 / 湖北移动源）置顶，点开可展开
     各自的配置；sources.toml 里其余源收进「更多源」折叠区，仍各自一个开关。
     复用 load_sources：它已经把 sources.toml、注入的咪咕、本省自动源汇到一起，
     并把面板关掉的标成 enabled=False。这里只读本地配置，不发网络。
@@ -1431,6 +1431,8 @@ class State:
         ``measure=True`` 时这一轮做真实抽测（码率/测速）；``skip_modules``
         用于全量更新跳过按独立整点更新的模块。``source`` 只用于日志标注来源。
         """
+        # 旧名 / 底层源名都归一到展示模块名（如「运营商官方源」→「湖北移动源」）
+        module = display_module(module) if str(module or "").strip() else ""
         with self.lock:
             if self.running:
                 return False
@@ -2231,7 +2233,7 @@ def make_handler(state: State):
             if path is None:
                 return
             if path == "/api/update":
-                # 可选 body：{"module": "运营商官方源"} 只重采这一个模块。
+                # 可选 body：{"module": "湖北移动源"} 只重采这一个模块（旧名也认）。
                 # 顶栏全量按钮和老客户端 POST 空 body，都按全量处理。
                 values = self._body()
                 module = str((values or {}).get("module") or "").strip()

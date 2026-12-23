@@ -426,9 +426,9 @@ class TestStandalone(unittest.TestCase):
         self.assertEqual(
             {(c.group, c.name) for c in rows},
         {("咪咕视频", "CCTV-1"), ("咪咕视频", "湖南卫视"),
-         ("运营商官方源", "CCTV-1"), ("第三方聚合源", "浙江卫视")},
+         ("湖北移动源", "CCTV-1"), ("第三方聚合源", "浙江卫视")},
         )
-        local = [c for c in rows if c.group == "运营商官方源"][0]
+        local = [c for c in rows if c.group == "湖北移动源"][0]
         self.assertEqual(len(local.streams), 2)  # 同模块同台聚合成两条线路
 
     def test_collector_keeps_official_flag_after_tagging(self):
@@ -477,7 +477,7 @@ class TestStandalone(unittest.TestCase):
         from iptvhd.relay import channel_slug
         wanted = channel_slug("咪咕独有台", "咪咕视频")
         self.assertIn(f"/live/{wanted}.m3u8", text)
-        self.assertNotEqual(wanted, channel_slug("咪咕独有台", "运营商官方源"))
+        self.assertNotEqual(wanted, channel_slug("咪咕独有台", "湖北移动源"))
 
 
 class TestServiceAndPanel(unittest.TestCase):

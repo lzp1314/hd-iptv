@@ -527,7 +527,7 @@ class TestStatusAndMeta(unittest.TestCase):
             root, s = _root(tmp, "hunan", "unicom")
             cat = _module_catalog(s)
             by = {b["name"]: b for b in cat["builtins"]}
-            official = by["运营商官方源"]
+            official = by["湖北移动源"]
             self.assertFalse(official["available"])
             self.assertFalse(official["enabled"])
             self.assertIn("仅湖北移动", official["skip_reason"])
@@ -552,8 +552,8 @@ class TestStatusAndMeta(unittest.TestCase):
             self._templated(root)
             cat = _module_catalog(s)
             by = {b["name"]: b for b in cat["builtins"]}
-            self.assertTrue(by["运营商官方源"]["available"])
-            self.assertTrue(by["运营商官方源"]["enabled"])
+            self.assertTrue(by["湖北移动源"]["available"])
+            self.assertTrue(by["湖北移动源"]["enabled"])
             # 湖北移动：本省官方源可打开（不再标不可用），但默认关闭
             local = by["本省官方源"]
             self.assertTrue(local["available"])

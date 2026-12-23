@@ -301,8 +301,9 @@ class KidsCatalogTest(unittest.TestCase):
         merged = merge_ip_modes({"央视频": "ipv4"}, {"少儿频道": "ipv6"})
         self.assertEqual(merged, {"央视频": "ipv4", "少儿频道": "ipv6"})
         # 官方源不允许 ipv4，合并时同样被打回 auto
-        merged = merge_ip_modes({"运营商官方源": "ipv6"}, {"运营商官方源": "ipv4"})
-        self.assertEqual(merged["运营商官方源"], "auto")
+        merged = merge_ip_modes({"湖北移动源": "ipv6"}, {"运营商官方源": "ipv4"})
+        self.assertEqual(merged["湖北移动源"], "auto")
+        self.assertNotIn("运营商官方源", merged)
 
 
 if __name__ == "__main__":

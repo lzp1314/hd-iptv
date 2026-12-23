@@ -44,9 +44,9 @@ def _probe_settings(**probe) -> Settings:
 
 class ModuleOrderTest(unittest.TestCase):
     def test_builtin_order_then_others(self):
-        got = _order_modules(["补充源-联通IPTV", "咪咕视频", "第三方聚合源", "央视频", "运营商官方源", "补充源-联通IPTV"])
+        got = _order_modules(["补充源-联通IPTV", "咪咕视频", "第三方聚合源", "央视频", "湖北移动源", "补充源-联通IPTV"])
         self.assertEqual(
-            got, ["运营商官方源", "央视频", "咪咕视频", "第三方聚合源", "补充源-联通IPTV"],
+            got, ["湖北移动源", "央视频", "咪咕视频", "第三方聚合源", "补充源-联通IPTV"],
             "内置模块按固定顺序在前，其余保持出现顺序且去重",
         )
 
@@ -83,24 +83,24 @@ class ProbeBudgetTest(unittest.TestCase):
         streams += [Stream(url="http://o/1.m3u8", source="运营商官方源", trusted=True)]
         calls: list[tuple] = []
 
-        def fake(rows, client, settings, log, *, module="", budget=None):
+        def fake(rows, client, settings, log, *, module="", budget=None, concurrency=None, priority=None):
             calls.append((module, len(rows), budget))
 
         with mock.patch("iptvhd.pipeline._probe_candidates", side_effect=fake):
             _probe_by_module(
                 streams, None, s, lambda _m: None,
-                ["我的自定义源", "第三方聚合源", "央视频", "运营商官方源"], {},
+                ["我的自定义源", "第三方聚合源", "央视频", "湖北移动源"], {},
             )
 
         self.assertEqual(
             [c[0] for c in calls],
-            ["运营商官方源", "央视频", "第三方聚合源", "我的自定义源"],
+            ["湖北移动源", "央视频", "第三方聚合源", "我的自定义源"],
             "探测顺序按模块固定顺序，后台串行逐个跑",
         )
         by = {c[0]: c for c in calls}
-        self.assertIsNone(by["运营商官方源"][2], "只有串行慢探的模块不占并发预算")
+        self.assertIsNone(by["湖北移动源"][2], "只有串行慢探的模块不占并发预算")
         self.assertEqual(by["央视频"][2], 60.0, "1 条的小模块也拿保底 60s")
-        self.assertEqual(by["第三方聚合源"][2], 75.0, "200 条 / 48 并发 = 5 批 * 15s")
+        self.assertEqual(by["第三方聚合源"][2], 360.0, "聚合源预算取保底 360s（agg_probe_budget）")
         self.assertEqual(by["我的自定义源"][2], 60.0, "5 条的小模块拿保底 60s")
 
     def test_probe_reason_classification(self):
@@ -237,7 +237,7 @@ enabled = true
 
 
 class LogSectionTest(unittest.TestCase):
-    NAMES = ["运营商官方源", "央视频", "咪咕视频", "第三方聚合源", "补充源-联通IPTV"]
+    NAMES = ["湖北移动源", "央视频", "咪咕视频", "第三方聚合源", "补充源-联通IPTV"]
 
     def test_tag_of_lines(self):
         names = set(self.NAMES)

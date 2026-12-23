@@ -40,6 +40,16 @@ max_height = 2160            # 画质上限：放开到 4K。芒果、浙江广�
                              # 中转空壳上——湖南卫视就是这么被挡掉的。4K 的排序见 models.need_mbps
 max_per_channel = 4          # 每个频道最终保留几个源
 allow_unknown_resolution = false  # 允许分辨率未知的流（脚本源常见，开了会混进标清）
+# ---- 第三方聚合源专属门槛（v0.11.37 起）：外部公开清单画质/速率普遍偏低 ----
+# 只作用于「第三方聚合源」，其它模块仍按上面的全局门槛。排序不变：高画质高速率
+# 优先，低速线路只排在后面当备用。
+agg_allow_unknown_resolution = true  # 聚合源允许分辨率未知（很多 m3u8 主清单不标 RESOLUTION）
+agg_min_height = 480          # 聚合源画质下限（480P 起，低于才丢）
+agg_min_speed_mbps = 0.3      # 聚合源最低速率（Mbps）
+agg_speed_ratio = 0.35        # 聚合源速率门槛 = 该档所需带宽 × 0.35（1080P 约 1.4 Mbps）
+agg_max_per_channel = 6       # 聚合源每个频道保留几条线路（慢的当备用）
+agg_concurrency = 48          # 聚合源探测并发（候选上千条，24 并发跑不完预算）
+agg_probe_budget = 360        # 聚合源探测预算保底（秒）；保证央视/卫视尽量探完
 probe_playlist_children = true    # 是否继续探测 m3u8 的子播放列表和分片
 # 抽测（央视频真实测速）以前按「每 N 轮抽一次」触发，现在改成按面板「运行设置 →
 # 抽测时刻」填的时刻做（存 panel.json，默认每天 02:00，留空 = 关闭抽测）。
