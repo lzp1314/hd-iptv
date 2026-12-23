@@ -442,7 +442,8 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
     并把面板关掉的标成 enabled=False。这里只读本地配置，不发网络。
     ``result`` 传入时，每个模块额外带上最近一次抓到的频道（分类 + 频道名）。
     """
-    from .settings import BUILTIN_MODULES, display_module
+    from .kids import KIDS_MODULE
+    from .settings import BUILTIN_MODULES, default_module_order, display_module, order_modules
 
     try:
         sources = load_sources(settings)
@@ -468,8 +469,14 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
         for row in (((result or {}).get("report", {}) or {}).get("modules", []) or [])
         if isinstance(row, dict) and str(row.get("name") or "").strip()
     }
+    # 模块顺序：默认顺序打底，面板拖拽保存过就按保存的顺序排（少儿频道也在内，
+    # 但它的卡片数据单独放在 catalog["kids"]，这里只跳过它）。
+    module_order = order_modules(default_module_order(), settings.module_order)
     builtins: list[dict] = []
-    for module, members in BUILTIN_MODULES.items():
+    for module in module_order:
+        if module not in BUILTIN_MODULES:
+            continue
+        members = BUILTIN_MODULES[module]
         # 模块只要有任意一个底层源在、且没被面板关，就算开着
         present = [m for m in members if m in by_name]
         available, skip_reason = _region_scope(settings, module)
@@ -504,8 +511,6 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
             from . import autoregion
             entry["local"] = autoregion.status(settings)
         builtins.append(entry)
-
-    from .kids import KIDS_MODULE
 
     # 少儿频道有专属卡片和独立开关，不在 BUILTIN_MODULES 里；这里也把它的
     # 频道清单带出去，卡片和配置弹窗才能像其它模块一样列出「抓到了哪些台」。
@@ -567,7 +572,7 @@ def _module_catalog(settings: Settings, result: dict | None = None) -> dict:
             if x.name in ledgers
         },
     }
-    return {"builtins": builtins, "others": others, "kids": kids, "custom": custom}
+    return {"builtins": builtins, "others": others, "kids": kids, "custom": custom, "order": module_order}
 
 
 # 日志行里的模块标记：[采集·第三方聚合源] / [探测·央视频] / [汇总·…]

@@ -3,6 +3,8 @@ let cache = [];
 let cacheKey = "";
 let settings = {};
 let settingsDirty = false;
+// 模块卡片正在被拖动排序：这期间暂停整块重绘，免得轮询把正拖着的卡片重建掉
+let moduleDragging = false;
 // 飞牛台标开关自己会上保存，保存的往返途中不能被轮询按旧值把勾抹掉。
 // 保存成功后还要再宽限几秒：这一轮轮询可能是在 POST 之前发出去的，带回来的
 // 是旧值，落地比 POST 的响应还晚。
@@ -540,6 +542,122 @@ function fillRemoteLogoNote(s, st) {
   note.textContent = `台标已就绪：${ready} 个台有公网直链${short}。`;
 }
 
+// ---- 模块卡片拖拽排序 ----
+// 顺序存 panel.json 的 module_order（数组，模块名）；自定义源卡片和「更多源」不参与，固定收尾。
+// 拖动只改面板展示顺序（以及自选订阅里的勾选清单），不影响采集和订阅输出。
+let moduleDragCtx = null;
+
+// 网格里当前卡片的顺序（只算带 data-module 的固定模块卡，不含自定义源）
+function moduleCardsInOrder(box) {
+  if (!box) return [];
+  return Array.from(box.querySelectorAll(":scope > .builtin-module[data-module]"))
+    .map((el) => String(el.dataset.module || ""))
+    .filter(Boolean);
+}
+
+// 按给定顺序重排卡片：逐个 appendChild，已存在的节点只是挪位置，不重建
+function arrangeModuleCards(box, order) {
+  if (!box || !Array.isArray(order)) return;
+  order.forEach((name) => {
+    const card = box.querySelector(`:scope > .builtin-module[data-module="${CSS.escape(String(name))}"]`);
+    if (card) box.appendChild(card);
+  });
+}
+
+function setModuleOrderNote(text, kind = "") {
+  const el = $("moduleOrderNote");
+  if (!el) return;
+  el.hidden = !text;
+  el.className = `hint result${kind ? " " + kind : ""}`;
+  el.textContent = text || "";
+}
+
+async function saveModuleOrder(order, okText) {
+  try {
+    const r = await fetch("api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ module_order: order }),
+    });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    settings = d.settings || settings;
+    setModuleOrderNote(okText || "顺序已保存，刷新页面也保持这个顺序。", "ok");
+    return true;
+  } catch (err) {
+    setModuleOrderNote(`顺序保存失败：${(err && err.message) || err}；已恢复为上次保存的顺序。`, "err");
+    if (settings) fillSettings(settings);
+    return false;
+  }
+}
+
+function bindModuleDrag(box) {
+  if (!box) return;
+  box.addEventListener("pointerdown", (e) => {
+    const handle = e.target.closest(".builtin-drag");
+    if (!handle || e.button > 0 || moduleDragging) return;
+    const card = handle.closest(".builtin-module[data-module]");
+    if (!card || card.parentElement !== box) return;
+    e.preventDefault();
+    moduleDragging = true;
+    moduleDragCtx = {
+      card,
+      box,
+      pointerId: e.pointerId,
+      startOrder: moduleCardsInOrder(box),
+    };
+    card.classList.add("is-dragging");
+    box.classList.add("is-sorting");
+    try { handle.setPointerCapture(e.pointerId); } catch (_) { /* 老浏览器忽略 */ }
+    setModuleOrderNote("");
+  });
+  box.addEventListener("pointermove", (e) => {
+    const ctx = moduleDragCtx;
+    if (!ctx || e.pointerId !== ctx.pointerId) return;
+    e.preventDefault();
+    const { card, box: grid } = ctx;
+    const x = e.clientX;
+    const y = e.clientY;
+    const others = Array.from(grid.querySelectorAll(":scope > .builtin-module[data-module]"))
+      .filter((c) => c !== card);
+    if (!others.length) return;
+    // 找离指针最近的那张卡（两列网格里直接按距离比，横向纵向都管用）
+    let target = null;
+    let best = Infinity;
+    for (const c of others) {
+      const r = c.getBoundingClientRect();
+      const dx = x < r.left ? r.left - x : (x > r.right ? x - r.right : 0);
+      const dy = y < r.top ? r.top - y : (y > r.bottom ? y - r.bottom : 0);
+      const dist = dx * dx + dy * dy;
+      if (dist < best) { best = dist; target = c; }
+    }
+    if (!target) return;
+    const r = target.getBoundingClientRect();
+    const sameRow = y >= r.top && y <= r.bottom;
+    // 同一行里按左右半边决定插前还是插后；跨行按上下半边
+    const before = sameRow ? x < r.left + r.width / 2 : y < r.top + r.height / 2;
+    if (before) grid.insertBefore(card, target);
+    else grid.insertBefore(card, target.nextSibling);
+  });
+  const endDrag = async (e) => {
+    const ctx = moduleDragCtx;
+    if (!ctx) return;
+    if (e && e.pointerId !== undefined && e.pointerId !== ctx.pointerId) return;
+    moduleDragCtx = null;
+    moduleDragging = false;
+    const { card, box: grid, startOrder } = ctx;
+    card.classList.remove("is-dragging");
+    grid.classList.remove("is-sorting");
+    const order = moduleCardsInOrder(grid);
+    // 只是点了一下把手没挪位置：不提交、不提示
+    if (order.join("|") === startOrder.join("|")) return;
+    setModuleOrderNote("正在保存顺序…");
+    await saveModuleOrder(order);
+  };
+  box.addEventListener("pointerup", endDrag);
+  box.addEventListener("pointercancel", endDrag);
+}
+
 function fillSettings(s) {
   if (settingsDirty) return;
   if ($("setPlayMode")) $("setPlayMode").value = s.play_mode || "direct";
@@ -591,7 +709,7 @@ function fillSettings(s) {
   const catalog = s.modules || {};
   const builtins = Array.isArray(catalog.builtins) ? catalog.builtins : [];
   const others = Array.isArray(catalog.others) ? catalog.others : [];
-  if ($("builtinModules")) {
+  if ($("builtinModules") && !moduleDragging) {
     const stNow = lastStatus || {};
     const runningNow = !!stNow.running;
     const busyModule = runningNow ? String(stNow.update_module || "") : "";
@@ -685,6 +803,7 @@ function fillSettings(s) {
         + `</label>`
         + `<button type="button" class="builtin-name">${esc(name)}</button>`
         + `<span class="module-type">${types.map(esc).join(" / ")}</span>`
+        + `<button type="button" class="builtin-drag" title="按住拖动调整模块顺序" aria-label="拖动调整「${esc(name)}」的顺序">⠿</button>`
         + `</div>`
         + `<p class="builtin-status ${busy ? "busy" : statusCls}">${esc(statusTxt)}</p>`
         + (ledTxt ? `<p class="hint builtin-ledger" title="${esc(ledTxt)}">${esc(ledTxt)}</p>` : "")
@@ -745,6 +864,7 @@ function fillSettings(s) {
       + `<label class="builtin-toggle"><input type="checkbox" id="kidsEnabled"${kidsOn ? " checked" : ""}></label>`
       + `<span class="builtin-name">少儿频道</span>`
       + `<span class="module-type">独立少儿源</span>`
+      + `<button type="button" class="builtin-drag" title="按住拖动调整模块顺序" aria-label="拖动调整「少儿频道」的顺序">⠿</button>`
       + `</div>`
       + `<p class="builtin-status ${kidsBusy ? "busy" : (kidsOn ? "on" : "off")}">${esc(kidStatus)}</p>`
       + (kidLed ? `<p class="hint builtin-ledger" title="${esc(kidLed)}">${esc(kidLed)}</p>` : "")
@@ -763,6 +883,8 @@ function fillSettings(s) {
     const kidsAnchor = $("builtinModules").querySelector('.builtin-module[data-module="第三方聚合源"]');
     if (kidsAnchor) kidsAnchor.insertAdjacentHTML("beforebegin", kidsHtml);
     else $("builtinModules").insertAdjacentHTML("beforeend", kidsHtml);
+    // 按后端给的顺序重排卡片：保存过自定义顺序就按自定义的来，没保存过就是默认顺序
+    arrangeModuleCards($("builtinModules"), catalog.order);
   }
   // 自定义源卡片排在所有内置卡片（含少儿频道）后面。它写在 index.html 里（不是字符串拼的，表单很长），
   // 这里把那个节点挪进网格容器末尾。
@@ -2221,33 +2343,30 @@ function newCustomSubId() {
   return `cs_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
-// 可供自选订阅挑选的模块清单：顺序和面板卡片一致
-// （运营商官方源 → 央视频 → 本省官方源 → 官方直连 → 咪咕视频 → 少儿频道 → 第三方聚合源），
-// 之后是自定义源 → 更多源
+// 可供自选订阅挑选的模块清单：固定模块顺序和面板卡片一致（按后端的 catalog.order：
+// 默认是 运营商官方源 → 央视频 → 本省官方源 → 官方直连 → 咪咕视频 → 少儿频道 → 第三方聚合源，
+// 面板拖拽排序后跟着变），之后是自定义源 → 更多源
 function customSubModules() {
   const cat = (settings && settings.modules) || {};
-  const out = [];
+  const order = Array.isArray(cat.order) ? cat.order : [];
+  const rank = (name) => {
+    const i = order.indexOf(String(name || ""));
+    return i < 0 ? 9999 : i;
+  };
+  const fixed = [];
+  (cat.builtins || []).forEach((m) => {
+    fixed.push({ token: m.key || m.name, name: m.name, collected: !!m.enabled });
+  });
   const kids = cat.kids || {};
-  let kidsDone = false;
-  const pushKids = () => {
-    if (kidsDone || !kids.name) return;
-    kidsDone = true;
-    out.push({
+  if (kids.name) {
+    fixed.push({
       token: kids.key || "kids",
       name: kids.name,
       collected: settings.kids_enabled !== false,
     });
-  };
-  (cat.builtins || []).forEach((m) => {
-    // 少儿频道排在第三方聚合源前面（与面板卡片顺序一致）
-    if (m.name === "第三方聚合源") pushKids();
-    out.push({
-      token: m.key || m.name,
-      name: m.name,
-      collected: !!m.enabled,
-    });
-  });
-  pushKids();
+  }
+  fixed.sort((a, b) => rank(a.name) - rank(b.name));
+  const out = fixed;
   const customItems = (cat.custom && Array.isArray(cat.custom.items)) ? cat.custom.items : [];
   customItems.forEach((x) => out.push({
     token: x.key || `x:${x.name}`,
@@ -2732,6 +2851,15 @@ document.addEventListener("DOMContentLoaded", () => {
         const row = document.querySelector(".kids-cartoon-row");
         if (row) row.hidden = !e.target.checked;
       }
+    });
+    // 卡片右上角 ⠿ 把手：按住拖动调整模块顺序，松手即保存
+    bindModuleDrag($("builtinModules"));
+  }
+  if ($("btnResetModuleOrder")) {
+    $("btnResetModuleOrder").addEventListener("click", async () => {
+      setModuleOrderNote("正在恢复默认顺序…");
+      const ok = await saveModuleOrder([], "已恢复默认顺序。");
+      if (ok && settings) fillSettings(settings);
     });
   }
   if ($("btnModuleModalClose")) $("btnModuleModalClose").addEventListener("click", closeModuleModal);

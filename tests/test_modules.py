@@ -150,6 +150,80 @@ class TestModuleSettings(unittest.TestCase):
         self.assertFalse(s3.module_disabled("运营商官方源"))
 
 
+class TestModuleOrder(unittest.TestCase):
+    """模块卡片拖拽排序：默认顺序 + panel.json 的 module_order 自定义顺序。"""
+
+    DEFAULT = [
+        "运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "少儿频道", "第三方聚合源",
+    ]
+
+    def test_default_order_puts_kids_before_aggregate(self):
+        from iptvhd.settings import default_module_order
+
+        self.assertEqual(default_module_order(), self.DEFAULT)
+
+    def test_order_modules_ignores_unknown_and_appends_missing(self):
+        from iptvhd.settings import order_modules
+
+        names = ["A", "B", "C", "D"]
+        self.assertEqual(order_modules(names, ["C", "A"]), ["C", "A", "B", "D"])
+        self.assertEqual(order_modules(names, ["X", "C", "C", "", None]), ["C", "A", "B", "D"])
+        self.assertEqual(order_modules(names, []), names)
+        self.assertEqual(order_modules(names, None), names)
+        # 保存的顺序里有已删除的模块：忽略它，其它模块一个不丢
+        self.assertEqual(order_modules(names, ["D", "已下线", "B"]), ["D", "B", "A", "C"])
+
+    def test_coerce_panel_cleans_module_order(self):
+        out = coerce_panel({"module_order": [" 央视频 ", "央视频", "", 42, "少儿频道"]})
+        self.assertEqual(out["module_order"], ["央视频", "少儿频道"])
+        self.assertEqual(coerce_panel({"module_order": "bad"})["module_order"], [])
+        many = coerce_panel({"module_order": [f"m{i}" for i in range(60)]})["module_order"]
+        self.assertEqual(len(many), 32)
+
+    def test_saved_order_applies_to_catalog_and_settings(self):
+        from iptvhd.service import _module_catalog
+
+        s = project()
+        self.assertEqual(s.module_order, [])
+        self.assertEqual(_module_catalog(s)["order"], self.DEFAULT)
+        self.assertEqual([b["name"] for b in _module_catalog(s)["builtins"]], [
+            "运营商官方源", "央视频", "本省官方源", "官方直连", "咪咕视频", "第三方聚合源",
+        ])
+        s.panel["module_order"] = ["第三方聚合源", "少儿频道", "央视频", "已不存在的模块"]
+        cat = _module_catalog(s)
+        # 内置卡片按保存顺序排；少儿频道数据在 catalog["kids"]，不出现在 builtins 里
+        self.assertEqual([b["name"] for b in cat["builtins"]], [
+            "第三方聚合源", "央视频", "运营商官方源", "本省官方源", "官方直连", "咪咕视频",
+        ])
+        # order 是前端排卡片用的完整顺序（含少儿频道），未知名字被丢掉、没列到的补在后面
+        self.assertEqual(cat["order"], [
+            "第三方聚合源", "少儿频道", "央视频", "运营商官方源", "本省官方源", "官方直连", "咪咕视频",
+        ])
+
+    def test_write_panel_persists_order_and_reload_keeps_it(self):
+        from iptvhd.service import _module_catalog
+        from iptvhd.settings import write_panel
+
+        s = project()
+        write_panel(s.panel_path, {"module_order": ["咪咕视频", "运营商官方源"]})
+        reloaded = load_settings(s.root)
+        self.assertEqual(reloaded.module_order, ["咪咕视频", "运营商官方源"])
+        self.assertEqual(
+            [b["name"] for b in _module_catalog(reloaded)["builtins"]][:2],
+            ["咪咕视频", "运营商官方源"],
+        )
+        self.assertEqual(_module_catalog(reloaded)["order"][:2], ["咪咕视频", "运营商官方源"])
+        # 只提交顺序不会顺手清掉 panel.json 里的其它项
+        write_panel(s.panel_path, {"hidden": ["某台"]})
+        again = load_settings(s.root)
+        self.assertEqual(again.module_order, ["咪咕视频", "运营商官方源"])
+        self.assertEqual(again.panel_get("hidden"), ["某台"])
+        # 恢复默认：空列表 = 回到默认顺序
+        write_panel(s.panel_path, {"module_order": []})
+        back = load_settings(s.root)
+        self.assertEqual(_module_catalog(back)["order"], self.DEFAULT)
+
+
 class TestSubscriptionFilter(unittest.TestCase):
     def test_disabled_module_disappears_from_subscription(self):
         from iptvhd.service import _module_visible

@@ -1018,3 +1018,29 @@ body.is-refresh-flash::after { animation: refresh-flash .45s ease-out; }
 /* 当前宽带上不可用的内置模块（如非湖北移动的「运营商官方源」）：整卡淡化 */
 .builtin-module.is-unavailable { opacity: .72; }
 .builtin-module.is-unavailable .builtin-toggle input { cursor: not-allowed; }
+/* 模块卡片拖拽排序：右上角 ⠿ 把手 + 拖动中的卡片样式 */
+.builtin-drag {
+  flex: none;
+  border: 0; background: none;
+  padding: 3px 6px; margin-left: 2px;
+  font-size: 16px; line-height: 1;
+  color: var(--muted);
+  cursor: grab;
+  touch-action: none;
+  border-radius: 6px;
+}
+.builtin-drag:hover { color: var(--text); background: var(--accent-soft); }
+.builtin-module.is-dragging {
+  opacity: .88;
+  border-color: var(--accent);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .12);
+  position: relative; z-index: 2;
+}
+.builtin-module.is-dragging .builtin-drag { cursor: grabbing; }
+.builtin-modules.is-sorting { user-select: none; }
+.module-order-bar {
+  display: flex; align-items: center; gap: 10px;
+  flex-wrap: wrap; margin: 0 0 8px;
+}
+.module-order-bar .hint { margin: 0; flex: 1; min-width: 200px; }
+.module-order-bar .btn { flex: none; }

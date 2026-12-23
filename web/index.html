@@ -187,6 +187,11 @@
           订阅里也立刻消失，不用等下一轮更新。想让订阅里只有咪咕，就只打开「咪咕视频」。
         </p>
         <p class="hint result" id="moduleStatus" hidden></p>
+        <div class="module-order-bar">
+          <span class="hint">卡片右上角 ⠿ 按住拖动可调整模块顺序，松手即保存；自定义源和「更多源」固定排在最后。</span>
+          <button type="button" class="btn mini" id="btnResetModuleOrder">恢复默认顺序</button>
+        </div>
+        <p class="hint result" id="moduleOrderNote" hidden></p>
         <p class="hint result" id="moduleUpdateNote" hidden></p>
         <div id="builtinModules" class="builtin-modules"></div>
         <!-- 自定义源：渲染模块时由脚本挪进 builtinModules 末尾（排在少儿频道后面），

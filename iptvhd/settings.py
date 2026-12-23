@@ -49,6 +49,34 @@ BUILTIN_MODULES: dict[str, tuple[str, ...]] = {
 }
 
 
+def default_module_order() -> list[str]:
+    """面板模块卡片的默认顺序：内置模块 + 少儿频道（排在「第三方聚合源」前）。"""
+    from .kids import KIDS_MODULE
+
+    names = list(BUILTIN_MODULES)
+    if "第三方聚合源" in names:
+        names.insert(names.index("第三方聚合源"), KIDS_MODULE)
+    else:
+        names.append(KIDS_MODULE)
+    return names
+
+
+def order_modules(names: list[str], saved: list[str] | None = None) -> list[str]:
+    """按面板保存的顺序排列模块名。
+
+    保存的顺序里：不存在的名字忽略、重复的去掉；没列到的（新加的模块、
+    老配置里没有这一项）按传入的默认顺序补在后面，保证每个模块都在。
+    """
+    available = [str(n) for n in names if str(n)]
+    picked: list[str] = []
+    for raw in saved or []:
+        name = str(raw or "").strip()
+        if name in available and name not in picked:
+            picked.append(name)
+    picked.extend(n for n in available if n not in picked)
+    return picked
+
+
 def display_module(source_name: str) -> str:
     """底层源名 → 面板展示的模块名。不在内置模块里的源原样返回。"""
     name = str(source_name or "").strip()
@@ -396,6 +424,20 @@ def coerce_panel(raw: dict) -> dict:
             })
         elif key == "custom_subs":
             out[key] = _clean_custom_subs(value)
+        elif key == "module_order":
+            # 面板模块卡片的自定义顺序（拖拽后保存）：只存模块名、去重、限长。
+            # 不校验名字此刻是否存在——模块以后增删时，order_modules 会兜底。
+            raw_list = value if isinstance(value, list) else []
+            order: list[str] = []
+            for x in raw_list:
+                if not isinstance(x, str):
+                    continue
+                name = x.strip()[:64]
+                if name and name not in order:
+                    order.append(name)
+                if len(order) >= 32:
+                    break
+            out[key] = order
         elif key in ("ysp_times", "measure_times"):
             # 央视频独立更新时刻 / 抽测时刻（"HH:MM" 列表）。空列表是合法值：
             # ysp_times 空 = 跟随全局全量；measure_times 空 = 关闭抽测。
@@ -585,6 +627,14 @@ class Settings:
         if not isinstance(raw, list):
             return []
         return [dict(x) for x in raw if isinstance(x, dict)]
+
+    @property
+    def module_order(self) -> list[str]:
+        """面板模块卡片的自定义顺序（panel.json 的 module_order）；空 = 默认顺序。"""
+        raw = self.panel_get("module_order")
+        if not isinstance(raw, list):
+            return []
+        return [str(x).strip() for x in raw if isinstance(x, str) and str(x).strip()]
 
     @property
     def ysp_times(self) -> list[str]:
