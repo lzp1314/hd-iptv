@@ -103,7 +103,7 @@
       <div class="form-group-head">
         <div class="form-group-title">
           <b>对外访问</b>
-          <span class="hint">面板怎么访问、播放器怎么取流、台标从哪来</span>
+          <span class="hint">面板怎么访问、播放器怎么取流、台标与节目单从哪来</span>
         </div>
         <button id="btnSaveSettings" class="btn primary mini">保存</button>
       </div>
@@ -114,16 +114,19 @@
           <option value="proxy">经本机转发</option>
         </select>
       </label>
-      <label>对外地址
-        <input id="setPublicUrl" type="text" placeholder="留空 = 用你打开面板的这个地址">
-      </label>
-      <label>台标地址（可选）
-        <input id="setLogoBase" type="text" placeholder="留空 = 跟对外地址走，例如 https://tv.example.com">
-        <span class="hint">飞牛影视由服务端拉台标，且不接内网地址，用局域网 IP 加订阅时图标全是灰块；填公网 https 域名即可只让台标走公网、播放仍走局域网。密码段自动补</span>
-      </label>
       <label>访问密码（留空 = 不设密码）
         <input id="setSecret" type="text" autocomplete="off" spellcheck="false"
                placeholder="例如 tv7Kd2x，只能用字母数字和 - _ .">
+      </label>
+      <label>对外地址
+        <input id="setPublicUrl" type="text" placeholder="留空 = 用你打开面板的这个地址">
+      </label>
+      <label>节目单源（留空关闭节目单）
+        <input id="setEpgSource" type="text" placeholder="https://epg.pw/xmltv/epg_CN.xml">
+      </label>
+      <label class="wide">台标地址（可选）
+        <input id="setLogoBase" type="text" placeholder="留空 = 跟对外地址走，例如 https://tv.example.com">
+        <span class="hint">飞牛影视由服务端拉台标，且不接内网地址，用局域网 IP 加订阅时图标全是灰块；填公网 https 域名即可只让台标走公网、播放仍走局域网。密码段自动补</span>
       </label>
       </div>
     </div>
@@ -139,6 +142,13 @@
       <label>自动更新间隔（小时，0 关闭）
         <input id="setInterval" type="number" min="0" max="168" step="0.5">
         <span class="hint">聚合源地址会过期，外网使用建议 4~6 小时</span>
+      </label>
+      <label>清单刷新（秒，越小越实时）
+        <input id="setTtl" type="number" min="0.5" max="15" step="0.5">
+        <span class="hint">央视频一份清单只给 3 片（约 15 秒），5 秒取一次等于取了 3 倍的货，容易撞限流；调到 10~12 秒既够用又省配额</span>
+      </label>
+      <label>分片缓存（MB，仅转发模式）
+        <input id="setCache" type="number" min="0" max="4096" step="8">
       </label>
       <div class="time-field">
         <span class="time-title">央视频独立更新（填时间，可加多个；都不填 = 跟随上面的全量间隔）</span>
@@ -156,16 +166,6 @@
           <span class="hint">只在填的时刻给央视频做一次真实测速（取票 + 读分片拿码率/速度），平时更新保持零请求、不再触发限流</span>
         </div>
       </div>
-      <label>清单刷新（秒，越小越实时）
-        <input id="setTtl" type="number" min="0.5" max="15" step="0.5">
-        <span class="hint">央视频一份清单只给 3 片（约 15 秒），5 秒取一次等于取了 3 倍的货，容易撞限流；调到 10~12 秒既够用又省配额</span>
-      </label>
-      <label>分片缓存（MB，仅转发模式）
-        <input id="setCache" type="number" min="0" max="4096" step="8">
-      </label>
-      <label>节目单源（留空关闭节目单）
-        <input id="setEpgSource" type="text" placeholder="https://epg.pw/xmltv/epg_CN.xml">
-      </label>
       </div>
     </div>
     <p class="hint" id="settingsNote">
